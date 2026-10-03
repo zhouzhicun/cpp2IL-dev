@@ -1,0 +1,58 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <Nullable>enable</Nullable>
+
+        <IsPackable>false</IsPackable>
+        <EnableNUnitRunner>true</EnableNUnitRunner>
+        <OutputType>Exe</OutputType>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Compile Include="../Cpp2IL/RuntimeLayoutStartup.cs" Link="RuntimeLayoutStartup.cs" />
+        <Compile Include="../Cpp2IL/RuntimeLayoutLibrary.cs" Link="RuntimeLayoutLibrary.cs" />
+        <Content Include="../Cpp2IL/RuntimeLayouts/*.json" Link="RuntimeLayoutLibrary/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+        <Compile Include="../Cpp2IL/SoftException.cs" Link="SoftException.cs" />
+        <Content Include="../Cpp2IL/RuntimeLayouts/2022.3.62f2-android-arm64-m31.1.json" Link="Fixtures/runtime-layout.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="../Cpp2IL/RuntimeLayouts/2021.3.56f2-android-arm64-m31.json" Link="Fixtures/runtime-layout-2021.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/color32-round.arm64" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-integer-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-float-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-fabd-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-vector-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-round-fixed-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-vector-lanes-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-vector-logical-immediate-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-vector-gp-copy-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-vector-word-arithmetic-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-vector-word-compare-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-vector-modified-immediate-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-system-crc-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-structured-memory-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-float-minmax-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-sqrt-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-move-wide-oracle.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/arm64-scalar-audit.json" CopyToOutputDirectory="PreserveNewest" />
+        <ProjectReference Include="..\Cpp2IL.Core\Cpp2IL.Core.csproj" />
+        <ProjectReference Include="../Cpp2IL.PostProcessing/Cpp2IL.PostProcessing.csproj" />
+        <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
+        <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <PackageReference Include="coverlet.msbuild" Version="10.0.1">
+          <PrivateAssets>all</PrivateAssets>
+          <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+        </PackageReference>
+        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.10.0" />
+        <PackageReference Include="NUnit" Version="5.0.0-beta.1" />
+        <PackageReference Include="NUnit3TestAdapter" Version="6.3.0" />
+        <PackageReference Include="NUnit.Analyzers" Version="4.14.0">
+          <PrivateAssets>all</PrivateAssets>
+          <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+        </PackageReference>
+        <PackageReference Include="coverlet.MTP" Version="10.0.1" />
+    </ItemGroup>
+
+</Project>

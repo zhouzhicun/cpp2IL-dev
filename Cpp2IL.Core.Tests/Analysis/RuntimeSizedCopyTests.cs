@@ -1,0 +1,156 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using Cpp2IL.Core.Analysis;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+using LibCpp2IL.BinaryStructures;
+
+namespace Cpp2IL.Core.Tests.Analysis;
+
+[NonParallelizable]
+public class RuntimeSizedCopyTests
+{
+    private ApplicationAnalysisContext _app = null!;
+    [SetUp] public void Load() => _app = TestGameLoader.LoadSimple2019Game();
+    private (InjectedMethodAnalysisContext Method, GenericParameterTypeAnalysisContext T) Make()
+    {
+        var owner = new InjectedTypeAnalysisContext(_app.Assemblies.First(), "Independent", "RuntimeSized" + Guid.NewGuid().ToString("N"),
+            _app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var method = owner.InjectMethodContext("Run", _app.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static);
+        var t = new GenericParameterTypeAnalysisContext("T", 0, Il2CppTypeEnum.IL2CPP_TYPE_MVAR, GenericParameterAttributes.None, method);
+        method.GenericParameters.Add(t); method.ReturnType = t;
+        method.Locals = []; method.ParameterLocals = []; method.AnalysisWarnings = [];
+        return (method, t);
+    }
+    private static LocalVariable Local(string name, TypeAnalysisContext? type = null) => new(name, new Register(null, name), type);
+
+    [TestCase("exact", true)] [TestCase("no-layout", false)] [TestCase("offset", false)]
+    [TestCase("wide", false)] [TestCase("signed", false)] [TestCase("ordered", false)] [TestCase("instance", false)]
+    public void SizeRequiresExactRuntimeClassAndUnsignedWordAccess(string variant, bool expected)
+    {
+        var (method, t) = Make();
+        if (variant != "no-layout") RuntimeLayoutContract.Attach(_app, new Dictionary<string, int> { ["Il2CppClass.stack_slot_size"] = 0xFC });
+        var owner = Local("class", variant == "instance" ? t : new RuntimeClassTypeAnalysisContext(t, _app.Assemblies.First()));
+        var size = Local("size");
+        var load = new Instruction(0, OpCode.Move, size, new MemoryOperand(owner, addend: variant == "offset" ? 0x100 : 0xFC))
+        { MemoryAccessSize = variant == "wide" ? 8 : 4,
+          NativeMemoryAccess = new(variant == "wide" ? 8 : 4, variant == "wide" ? 64 : 32, variant == "signed", false, variant == "ordered") };
+        method.ControlFlowGraph = new([load, new(1, OpCode.Return)]);
+        Assert.That(RuntimeTypeSizeRecovery.Run(method), Is.EqualTo(expected));
+        if (expected)
+        {
+            Assert.That(load.Operands[1], Is.EqualTo(new RuntimeTypeSize(t)));
+            Assert.That(load.NativeMemoryAccess, Is.Null);
+            Assert.That(RuntimeTypeSizeRecovery.Run(method), Is.False);
+        }
+    }
+
+    [Test]
+    public void RecoveredOperationExecutesForReferenceAndSeveralValueSizes([Values("memcpy", "memmove", "memset")] string operation, [Values] bool mutateSource)
+    {
+        var (method, t) = Make();
+        method.Parameters.Add(new InjectedParameterAnalysisContext("input", t, ParameterAttributes.None, 0, method));
+        var input = Local("input", t); input.ParameterIndex = 0;
+        var destination = Local("destination", t);
+        var size = Local("size", _app.SystemTypes.SystemUInt32Type);
+        var extendedSize = Local("extended", _app.SystemTypes.SystemUInt64Type);
+        var call = new Instruction(3, OpCode.Call, new Immediate(1), Local("nativeResult"), new AddressOf(destination),
+            operation == "memset" ? new Immediate(0) : new AddressOf(input), extendedSize)
+            { NativePrototype = NativeCallPrototype.Find(operation), Address = 0x1000 };
+        List<Instruction> instructions = [new(0, OpCode.Move, size, new RuntimeTypeSize(t)),
+            new(1, OpCode.Move, extendedSize, size) { IntegerMoveWidth = 32 }, new(2, OpCode.Jump, call), call,
+            new(5, OpCode.Return, destination)];
+        if (mutateSource) instructions.Insert(instructions.Count - 1, new(4, OpCode.WriteLocal, input, new Immediate(0)));
+        method.ControlFlowGraph = new(instructions);
+        method.Locals = [input, destination, size, extendedSize]; method.ParameterLocals = [input];
+        Assert.That(RuntimeSizedCopyRecovery.Run(method), Is.True);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.WriteLocal));
+        Assert.That(call.Address, Is.EqualTo(0x1000));
+        Assert.That(RuntimeSizedCopyRecovery.Run(method), Is.False);
+        SsaSimplifier.Run(method);
+        Simplifier.Simplify(method);
+        var run = new AggregateExecutionHarness(_app).Emit(method).GetMethod("Run")!;
+        object[] values = [123, 123456789012345L, Guid.NewGuid(), "reference", new object(), (42L, 43L, 44L)];
+        foreach (var value in values)
+        {
+            var type = value.GetType();
+            var actual = run.MakeGenericMethod(type).Invoke(null, [value]);
+            var expected = operation == "memset" ? type.IsValueType ? Activator.CreateInstance(type) : null : value;
+            Assert.That(actual, Is.EqualTo(expected), type.FullName);
+        }
+    }
+
+    [Test]
+    public void UsedNativeReturnStillNamesTheDestinationStorage()
+    {
+        var (method, t) = Make();
+        var destination = Local("destination", t); var returned = Local("returned");
+        var call = new Instruction(0, OpCode.Call, new Immediate(1), returned, new AddressOf(destination), new Immediate(0), new RuntimeTypeSize(t))
+            { NativePrototype = NativeCallPrototype.Find("memset") };
+        var use = new Instruction(1, OpCode.Return, returned);
+        method.ControlFlowGraph = new([call, use]);
+        Assert.That(RuntimeSizedCopyRecovery.Run(method), Is.True);
+        var preserved = method.ControlFlowGraph.Instructions.Single(i => i.OpCode == OpCode.Move);
+        Assert.That(preserved.Operands[0], Is.SameAs(returned));
+        Assert.That(preserved.Operands[1], Is.TypeOf<AddressOf>());
+        Assert.That(((AddressOf)preserved.Operands[1]).Target, Is.SameAs(destination));
+    }
+
+    [Test]
+    public void NonDominatingSizeDoesNotEnableCopy()
+    {
+        var (method, t) = Make();
+        var size = Local("size"); var destination = Local("destination", t);
+        var call = new Instruction(3, OpCode.Call, new Immediate(1), Local("result"), new AddressOf(destination), new Immediate(0), size)
+            { NativePrototype = NativeCallPrototype.Find("memset") };
+        method.ControlFlowGraph = new([new(0, OpCode.ConditionalJump, call, Local("condition")),
+            new(1, OpCode.Move, size, new RuntimeTypeSize(t)), new(2, OpCode.Jump, call), call, new(4, OpCode.Return)]);
+        Assert.That(RuntimeSizedCopyRecovery.Run(method), Is.False);
+    }
+
+    [TestCase("other-T")] [TestCase("frame")] [TestCase("raw-pointer")] [TestCase("narrow-size")]
+    [TestCase("changed-size")] [TestCase("nonzero")] [TestCase("checked-copy")]
+    public void InsufficientOrConflictingExtentEvidenceKeepsNativeCall(string variant)
+    {
+        var (method, t) = Make();
+        var (_, otherT) = Make();
+        var destination = Local(variant == "frame" ? "stack_-80" : "destination", variant == "other-T" ? otherT : t);
+        var size = Local("size");
+        var define = new Instruction(0, OpCode.Move, size, new RuntimeTypeSize(t)) { IntegerMoveWidth = variant == "narrow-size" ? 16 : 64 };
+        var call = new Instruction(2, OpCode.Call, new Immediate(1), Local("result"),
+            variant == "raw-pointer" ? destination : new AddressOf(destination), new Immediate(variant == "nonzero" ? 1 : 0), size)
+            { NativePrototype = NativeCallPrototype.Find(variant == "checked-copy" ? "__memcpy_chk" : "memset") };
+        var instructions = new List<Instruction> { define };
+        if (variant == "changed-size") instructions.Add(new(1, OpCode.Move, size, new Immediate(3)));
+        instructions.Add(call); instructions.Add(new(3, OpCode.Return));
+        method.ControlFlowGraph = new(instructions);
+        Assert.That(RuntimeSizedCopyRecovery.Run(method), Is.False);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.Call));
+    }
+
+    [TestCase(false)] [TestCase(true)]
+    public void SymbolicSizeEmissionUsesClosedInstantiation(bool wide)
+    {
+        var (method, t) = Make(); method.ReturnType = wide ? _app.SystemTypes.SystemUInt64Type : _app.SystemTypes.SystemUInt32Type;
+        method.ControlFlowGraph = new([new(0, OpCode.Return, new RuntimeTypeSize(t))]);
+        var run = new AggregateExecutionHarness(_app).Emit(method).GetMethod("Run")!;
+        foreach (var (type, expected) in new[] { (typeof(byte), 1u), (typeof(int), 4u), (typeof(long), 8u),
+                     (typeof(Guid), 16u), (typeof(string), (uint)IntPtr.Size) })
+            Assert.That(run.MakeGenericMethod(type).Invoke(null, null), Is.EqualTo(expected));
+    }
+
+    [Test]
+    public void NativeWideArithmeticZeroExtendsTheSymbolicSize()
+    {
+        var (method, t) = Make(); method.ReturnType = _app.SystemTypes.SystemUInt64Type;
+        var result = Local("result", method.ReturnType); method.Locals.Add(result);
+        method.ControlFlowGraph = new([new(0, OpCode.Add, result, new RuntimeTypeSize(t), new Immediate(0x100000000))
+            { IntegerArithmeticWidth = 64 }, new(1, OpCode.Return, result)]);
+        var run = new AggregateExecutionHarness(_app).Emit(method).GetMethod("Run")!;
+        Assert.That(run.MakeGenericMethod(typeof(Guid)).Invoke(null, null), Is.EqualTo(0x100000010UL));
+    }
+}

@@ -1,0 +1,467 @@
+using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using Cpp2IL.Core.Logging;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+using Iced.Intel;
+using LibCpp2IL;
+using LibCpp2IL.Reflection;
+
+namespace Cpp2IL.Core.Il2CppApiFunctions;
+
+[SuppressMessage("ReSharper", "InconsistentNaming")]
+public abstract class BaseKeyFunctionAddresses
+{
+    public ulong il2cpp_codegen_initialize_method; //Either this
+    public ulong il2cpp_codegen_initialize_runtime_metadata; //Or this, are present, depending on metadata version, but not exported.
+    public ulong il2cpp_codegen_initialize_runtime_metadata_inline; //Thunk of the above without the memory barrier, and it hands the value back. Exception handlers use it.
+    public ulong il2cpp_vm_metadatacache_initializemethodmetadata; //This is thunked from the above (but only pre-27?)
+    public ulong il2cpp_runtime_class_init_export; //Api function (exported)
+    public ulong il2cpp_runtime_class_init_actual; //Thunked from above
+    public ulong il2cpp_codegen_runtime_class_init; //Thunked TO the above, called by managed method bodies
+    public ulong il2cpp_object_new; //Api Function (exported)
+    public ulong il2cpp_vm_object_new; //Thunked from above
+    public ulong il2cpp_codegen_object_new; //Thunked TO above
+    public ulong il2cpp_array_new_specific; //Api function (exported)
+    public ulong il2cpp_vm_array_new_specific; //Thunked from above
+    public ulong SzArrayNew; //Thunked TO above.
+    public ulong il2cpp_type_get_object; //Api function (exported)
+    public ulong il2cpp_vm_reflection_get_type_object; //Thunked from above
+    public ulong il2cpp_resolve_icall; //Api function (exported)
+    public ulong InternalCalls_Resolve; //Thunked from above.
+
+    public ulong il2cpp_string_new; //Api function (exported)
+    public ulong il2cpp_vm_string_new; //Thunked from above
+    public ulong il2cpp_string_new_wrapper; //Api function
+    public ulong il2cpp_vm_string_newWrapper; //Thunked from above
+    public ulong il2cpp_codegen_string_new_wrapper; //Not sure if actual name, used in ARM64 attribute gens, thunks TO above.
+
+    public ulong il2cpp_value_box; //Api function (exported)
+    public ulong il2cpp_vm_object_box; //Thunked from above
+
+    public ulong il2cpp_object_unbox; //Api function
+    public ulong il2cpp_vm_object_unbox; //Thunked from above
+
+    public ulong il2cpp_raise_exception; //Api function (exported)
+    public ulong il2cpp_vm_exception_raise; //Thunked from above
+    public ulong il2cpp_codegen_raise_exception; //Thunked TO above. don't know real name.
+
+    public ulong il2cpp_vm_object_is_inst; //Not exported, not thunked. Can be located via the Type#IsInstanceOfType icall.
+    public ulong il2cpp_codegen_object_is_inst; //Thunk of the above that managed code calls for isinst/castclass.
+    public ulong il2cpp_codegen_memory_barrier; //A bare memory barrier (volatile accesses), meaningless for IL.
+    public ulong il2cpp_codegen_null_check; //"if (obj == null) throw NullReferenceException" as a function; IL does that implicitly.
+    public ulong il2cpp_codegen_atomic_compare_exchange; //Interlocked.CompareExchange on a pointer-sized slot (ldaxr/stlxr loop).
+
+    public ulong il2cpp_codegen_write_barrier; //Not exported, not thunked. Located via corlib methods which store a reference into a field. Zero if the build has write barriers disabled.
+
+    public ulong AddrPInvokeLookup; //TODO Re-find this and fix name
+
+    public IEnumerable<KeyValuePair<string, ulong>> Pairs => resolvedAddressMap;
+
+    protected ApplicationAnalysisContext _appContext = null!; //Always initialized before used
+
+    protected LibCpp2IlReflectionCache ReflectionCache =>
+        _appContext.LibCpp2IlContext.ReflectionCache;
+
+    private readonly Dictionary<string, ulong> resolvedAddressMap = [];
+    private readonly HashSet<ulong> resolvedAddressSet = [];
+
+    /// <summary>Single-branch thunks of key functions (address of the thunk => address of the function it jumps to).</summary>
+    private readonly Dictionary<ulong, ulong> thunkAliases = [];
+
+    public bool IsKeyFunctionAddress(ulong address)
+    {
+        return address != 0 && (resolvedAddressSet.Contains(address) || thunkAliases.ContainsKey(address));
+    }
+
+    /// <summary>The key function a thunk stands for, or the address itself if it is not a known thunk.</summary>
+    public ulong CanonicalAddress(ulong address) => thunkAliases.TryGetValue(address, out var target) ? target : address;
+
+    /// <summary>Registers a helper identified outside this class as standing for a resolved key function.</summary>
+    public void AddAlias(ulong helper, ulong target) => AddThunkAlias(helper, target);
+
+    protected void AddThunkAlias(ulong thunk, ulong target)
+    {
+        if (thunk != 0 && target != 0 && thunk != target && !resolvedAddressSet.Contains(thunk))
+            thunkAliases[thunk] = target;
+    }
+
+    /// <summary>
+    /// Registers every single-branch thunk of an already resolved key function as an alias of it, so a call through
+    /// the thunk is recognised the same way. Instruction sets that cannot scan for thunks do nothing.
+    /// </summary>
+    protected virtual void FindThunkAliases() { }
+
+    public IReadOnlyCollection<ulong> ResolvedAddresses => resolvedAddressSet;
+
+    private void FindExport(string name, out ulong ptr)
+    {
+        Logger.Verbose($"\tLooking for Exported {name} function...");
+        ptr = _appContext.Binary.GetVirtualAddressOfExportedFunctionByName(name);
+
+        Logger.VerboseNewline(ptr == 0 ? "Not found" : $"Found at 0x{ptr:X}");
+    }
+
+    public virtual void Find(ApplicationAnalysisContext applicationAnalysisContext)
+    {
+        _appContext = applicationAnalysisContext;
+        Init(applicationAnalysisContext);
+
+        //Try to find System.Exception (should always be there)
+        TryGetInitMetadataFromException();
+
+        //New Object
+        FindExport("il2cpp_object_new", out il2cpp_object_new);
+
+        //Type => Object
+        FindExport("il2cpp_type_get_object", out il2cpp_type_get_object);
+
+        //Resolve ICall
+        FindExport("il2cpp_resolve_icall", out il2cpp_resolve_icall);
+
+        //New String
+        FindExport("il2cpp_string_new", out il2cpp_string_new);
+
+        //New string wrapper
+        FindExport("il2cpp_string_new_wrapper", out il2cpp_string_new_wrapper);
+
+        //Box Value
+        FindExport("il2cpp_value_box", out il2cpp_value_box);
+
+        //Unbox Value
+        FindExport("il2cpp_object_unbox", out il2cpp_object_unbox);
+
+        //Raise Exception
+        FindExport("il2cpp_raise_exception", out il2cpp_raise_exception);
+
+        //Class Init
+        FindExport("il2cpp_runtime_class_init", out il2cpp_runtime_class_init_export);
+
+        //New array of fixed size
+        FindExport("il2cpp_array_new_specific", out il2cpp_array_new_specific);
+
+        //Object IsInst
+        il2cpp_vm_object_is_inst = GetObjectIsInstFromSystemType();
+
+        il2cpp_codegen_memory_barrier = FindMemoryBarrier();
+        il2cpp_codegen_null_check = FindNullCheck();
+        il2cpp_codegen_atomic_compare_exchange = FindAtomicCompareExchange();
+
+        // The castclass sequence (bl IsInst; cbnz x0; ... bl raise_invalid_cast) is the most reliable evidence of all,
+        // so let it override a guess from Type.IsInstanceOfType
+        var fromCasts = GetObjectIsInstFromCastPattern();
+        if (fromCasts != 0)
+        {
+            il2cpp_codegen_object_is_inst = fromCasts;
+            var actual = FindFunctionThisIsAThunkOf(fromCasts);
+            il2cpp_vm_object_is_inst = actual != 0 ? actual : fromCasts;
+        }
+        else if (il2cpp_vm_object_is_inst != 0)
+        {
+            il2cpp_codegen_object_is_inst = FindAllThunkFunctions(il2cpp_vm_object_is_inst).FirstOrDefault();
+        }
+
+        //GC write barrier
+        il2cpp_codegen_write_barrier = GetWriteBarrier();
+
+        AttemptInstructionAnalysisToFillGaps();
+
+        FindThunks();
+        InitializeResolvedAddresses();
+        FindThunkAliases();
+    }
+
+    protected void TryGetInitMetadataFromException()
+    {
+        //Exception.get_Message() - first call is either to codegen_initialize_method (< v27) or codegen_initialize_runtime_metadata
+        Logger.VerboseNewline("\tLooking for Type System.Exception, Method get_Message...");
+
+        var type = ReflectionCache.GetType("Exception", "System")!;
+        Logger.VerboseNewline("\t\tType Located. Ensuring method exists...");
+        var targetMethod = type.Methods!.FirstOrDefault(m => m.Name == "get_Message");
+        if (targetMethod != null) //Check struct contains valid data
+        {
+            Logger.VerboseNewline($"\t\tTarget Method Located at {targetMethod.MethodPointer}. Taking first CALL as the (version-specific) metadata initialization function...");
+
+            var target = FindFirstCallTargetInMethod(targetMethod.MethodPointer);
+
+            if (target == 0)
+            {
+                Logger.WarnNewline("Couldn't find any call instructions in the method body. This is not expected. Will not have metadata initialization function.");
+                return;
+            }
+
+            if (_appContext.MetadataVersion < 27)
+            {
+                il2cpp_codegen_initialize_method = target;
+                Logger.VerboseNewline($"\t\til2cpp_codegen_initialize_method => 0x{il2cpp_codegen_initialize_method:X}");
+            }
+            else
+            {
+                il2cpp_codegen_initialize_runtime_metadata = target;
+                Logger.VerboseNewline($"\t\til2cpp_codegen_initialize_runtime_metadata => 0x{il2cpp_codegen_initialize_runtime_metadata:X}");
+            }
+        }
+    }
+
+    // the address the first call instruction in the method at methodVa targets, or 0 if there is none or this isn't supported
+    protected virtual ulong FindFirstCallTargetInMethod(ulong methodVa) => 0;
+
+    protected virtual void AttemptInstructionAnalysisToFillGaps()
+    {
+    }
+
+    private void FindThunks()
+    {
+        if (il2cpp_object_new != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_object_new to vm::Object::New...");
+            il2cpp_vm_object_new = FindFunctionThisIsAThunkOf(il2cpp_object_new, true);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_vm_object_new:X}");
+        }
+
+        if (il2cpp_vm_object_new != 0)
+        {
+            Logger.Verbose("\tLooking for il2cpp_codegen_object_new as a thunk of vm::Object::New...");
+
+            var potentialThunks = FindAllThunkFunctions(il2cpp_vm_object_new, 16);
+
+            //Sort by caller count in ascending order
+            var list = potentialThunks.Select(ptr => (ptr, count: GetCallerCount(ptr))).ToList();
+            list.SortByExtractedKey(pair => pair.count);
+
+            //Sort in descending order - most called first
+            list.Reverse();
+
+            //Take first as the target
+            il2cpp_codegen_object_new = list.FirstOrDefault().ptr;
+
+            Logger.VerboseNewline($"Found at 0x{il2cpp_codegen_object_new:X}");
+        }
+
+        if (il2cpp_type_get_object != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_resolve_icall to Reflection::GetTypeObject...");
+            il2cpp_vm_reflection_get_type_object = FindFunctionThisIsAThunkOf(il2cpp_type_get_object);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_vm_reflection_get_type_object:X}");
+        }
+
+        if (il2cpp_resolve_icall != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_resolve_icall to InternalCalls::Resolve...");
+            InternalCalls_Resolve = FindFunctionThisIsAThunkOf(il2cpp_resolve_icall);
+            Logger.VerboseNewline($"Found at 0x{InternalCalls_Resolve:X}");
+        }
+
+        if (il2cpp_string_new != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_string_new to String::New...");
+            il2cpp_vm_string_new = FindFunctionThisIsAThunkOf(il2cpp_string_new);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_vm_string_new:X}");
+        }
+
+        if (il2cpp_string_new_wrapper != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_string_new_wrapper to String::NewWrapper...");
+            il2cpp_vm_string_newWrapper = FindFunctionThisIsAThunkOf(il2cpp_string_new_wrapper);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_vm_string_newWrapper:X}");
+        }
+
+        if (il2cpp_vm_string_newWrapper != 0)
+        {
+            Logger.Verbose("\tMapping String::NewWrapper to il2cpp_codegen_string_new_wrapper...");
+            il2cpp_codegen_string_new_wrapper = FindAllThunkFunctions(il2cpp_vm_string_newWrapper, 0, il2cpp_string_new_wrapper).FirstOrDefault();
+            Logger.VerboseNewline($"Found at 0x{il2cpp_codegen_string_new_wrapper:X}");
+        }
+
+        if (il2cpp_value_box != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_value_box to Object::Box...");
+            il2cpp_vm_object_box = FindFunctionThisIsAThunkOf(il2cpp_value_box);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_vm_object_box:X}");
+        }
+
+        if (il2cpp_object_unbox != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_object_unbox to Object::Unbox...");
+            il2cpp_vm_object_unbox = FindFunctionThisIsAThunkOf(il2cpp_object_unbox);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_vm_object_unbox:X}");
+        }
+
+        if (il2cpp_raise_exception != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_raise_exception to il2cpp::vm::Exception::Raise...");
+            il2cpp_vm_exception_raise = FindFunctionThisIsAThunkOf(il2cpp_raise_exception, true);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_vm_exception_raise:X}");
+        }
+
+        if (il2cpp_vm_exception_raise != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp::vm::Exception::Raise to il2cpp_codegen_raise_exception...");
+            il2cpp_codegen_raise_exception = FindAllThunkFunctions(il2cpp_vm_exception_raise, 4, il2cpp_raise_exception).FirstOrDefault();
+            Logger.VerboseNewline($"Found at 0x{il2cpp_codegen_raise_exception:X}");
+        }
+
+        if (il2cpp_codegen_initialize_runtime_metadata != 0)
+        {
+            Logger.Verbose("\tLooking for il2cpp_codegen_initialize_runtime_metadata_inline as a thunk of the metadata init...");
+            il2cpp_codegen_initialize_runtime_metadata_inline = FindAllThunkFunctions(il2cpp_codegen_initialize_runtime_metadata).FirstOrDefault();
+
+            // The non-inline version wraps the real initializer with a memory barrier; the inline version tail-calls
+            // that same initializer directly, so also look for thunks of whatever the wrapper calls
+            if (il2cpp_codegen_initialize_runtime_metadata_inline == 0)
+            {
+                var actualInitializer = FindFirstCallTargetInMethod(il2cpp_codegen_initialize_runtime_metadata);
+                if (actualInitializer != 0)
+                    il2cpp_codegen_initialize_runtime_metadata_inline = FindAllThunkFunctions(actualInitializer, 0, il2cpp_codegen_initialize_runtime_metadata).FirstOrDefault();
+            }
+
+            Logger.VerboseNewline($"Found at 0x{il2cpp_codegen_initialize_runtime_metadata_inline:X}");
+        }
+
+        if (il2cpp_runtime_class_init_export != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_runtime_class_init to il2cpp:vm::Runtime::ClassInit...");
+            il2cpp_runtime_class_init_actual = FindFunctionThisIsAThunkOf(il2cpp_runtime_class_init_export);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_runtime_class_init_actual:X}");
+        }
+
+        if (il2cpp_runtime_class_init_actual != 0)
+        {
+            Logger.Verbose("\tLooking for il2cpp_codegen_runtime_class_init as a thunk of Runtime::ClassInit...");
+
+            var potentialThunks = FindAllThunkFunctions(il2cpp_runtime_class_init_actual, 16, il2cpp_runtime_class_init_export)
+                .Select(ptr => (ptr, count: GetCallerCount(ptr)))
+                .ToList();
+            potentialThunks.SortByExtractedKey(pair => pair.count);
+            potentialThunks.Reverse();
+
+            // don't clobber a value an instruction-set-specific pass already found (wasm finds no thunks here)
+            if (potentialThunks.FirstOrDefault().ptr is var thunk && thunk != 0)
+                il2cpp_codegen_runtime_class_init = thunk;
+
+            Logger.VerboseNewline($"Found at 0x{il2cpp_codegen_runtime_class_init:X}");
+        }
+
+        if (il2cpp_array_new_specific != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_array_new_specific to vm::Array::NewSpecific...");
+            il2cpp_vm_array_new_specific = FindFunctionThisIsAThunkOf(il2cpp_array_new_specific);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_vm_array_new_specific:X}");
+        }
+
+        if (il2cpp_vm_array_new_specific != 0)
+        {
+            Logger.Verbose("\tLooking for SzArrayNew as a thunk function proxying Array::NewSpecific...");
+            SzArrayNew = FindAllThunkFunctions(il2cpp_vm_array_new_specific, 4, il2cpp_array_new_specific).FirstOrDefault();
+            Logger.VerboseNewline($"Found at 0x{SzArrayNew:X}");
+        }
+    }
+
+    protected abstract ulong GetObjectIsInstFromSystemType();
+
+    /// <summary>
+    /// Finds the function managed code calls for isinst/castclass by its use: the callee whose result is null-checked
+    /// right before a call to a noreturn helper (the InvalidCastException raiser). Instruction sets that cannot
+    /// scan for this return 0.
+    /// </summary>
+    protected virtual ulong GetObjectIsInstFromCastPattern() => 0;
+
+    /// <summary>The function that is nothing but a memory barrier and a return, if the instruction set can spot it.</summary>
+    protected virtual ulong FindMemoryBarrier() => 0;
+
+    /// <summary>The function that returns if its argument is non-null and otherwise raises NullReferenceException, if the instruction set can spot it.</summary>
+    protected virtual ulong FindNullCheck() => 0;
+
+    /// <summary>The pointer-sized compare-and-swap primitive (Interlocked.CompareExchange), if the instruction set can spot it.</summary>
+    protected virtual ulong FindAtomicCompareExchange() => 0;
+
+    /// <summary>
+    /// Locates Il2CppCodeGenWriteBarrier, the GC write barrier emitted after every reference store into a
+    /// heap object. Returns 0 where it can't be found, including builds which have write barriers disabled.
+    /// </summary>
+    protected virtual ulong GetWriteBarrier() => 0;
+
+    /// <summary>
+    /// Given a function at addr, find a function which serves no purpose other than to call addr.
+    /// </summary>
+    /// <param name="addr">The address of the function to call.</param>
+    /// <param name="maxBytesBack">The maximum number of bytes to go back from any branching instructions to find the actual start of the thunk function.</param>
+    /// <param name="addressesToIgnore">A list of function addresses which this function must not return</param>
+    /// <returns>The address of the first function in the file which thunks addr, starts within maxBytesBack bytes of the branch, and is not contained within addressesToIgnore, else 0 if none can be found.</returns>
+    protected abstract IEnumerable<ulong> FindAllThunkFunctions(ulong addr, uint maxBytesBack = 0, params ulong[] addressesToIgnore);
+
+    /// <summary>
+    /// Given a function at thunkPtr, return the address of the function that said function exists only to call.
+    /// That is, given a function which performs no meaningful operations other than to call x, return the address of x.
+    /// </summary>
+    /// <param name="thunkPtr">The address of the thunk function</param>
+    /// <param name="prioritiseCall">True to prioritise "call" statements - conditional flow transfer - over "jump" statements - unconditional flow transfer. False for the inverse.</param>
+    /// <returns>The address of the thunked function, if it can be found, else 0</returns>
+    protected abstract ulong FindFunctionThisIsAThunkOf(ulong thunkPtr, bool prioritiseCall = false);
+
+    protected abstract int GetCallerCount(ulong toWhere);
+
+    protected virtual void Init(ApplicationAnalysisContext context)
+    {
+        _appContext = context;
+    }
+
+    private void InitializeResolvedAddresses()
+    {
+        resolvedAddressMap.Clear();
+        resolvedAddressSet.Clear();
+
+        AddResolved(il2cpp_codegen_initialize_method);
+        AddResolved(il2cpp_codegen_initialize_runtime_metadata);
+        AddResolved(il2cpp_codegen_initialize_runtime_metadata_inline);
+        AddResolved(il2cpp_vm_metadatacache_initializemethodmetadata);
+        AddResolved(il2cpp_runtime_class_init_export);
+        AddResolved(il2cpp_runtime_class_init_actual);
+        AddResolved(il2cpp_codegen_runtime_class_init);
+        AddResolved(il2cpp_object_new);
+        AddResolved(il2cpp_vm_object_new);
+        AddResolved(il2cpp_codegen_object_new);
+        AddResolved(il2cpp_array_new_specific);
+        AddResolved(il2cpp_vm_array_new_specific);
+        AddResolved(SzArrayNew);
+        AddResolved(il2cpp_type_get_object);
+        AddResolved(il2cpp_vm_reflection_get_type_object);
+        AddResolved(il2cpp_resolve_icall);
+        AddResolved(InternalCalls_Resolve);
+
+        AddResolved(il2cpp_string_new);
+        AddResolved(il2cpp_vm_string_new);
+        AddResolved(il2cpp_string_new_wrapper);
+        AddResolved(il2cpp_vm_string_newWrapper);
+        AddResolved(il2cpp_codegen_string_new_wrapper);
+
+        AddResolved(il2cpp_value_box);
+        AddResolved(il2cpp_vm_object_box);
+
+        AddResolved(il2cpp_object_unbox);
+        AddResolved(il2cpp_vm_object_unbox);
+
+        AddResolved(il2cpp_raise_exception);
+        AddResolved(il2cpp_vm_exception_raise);
+        AddResolved(il2cpp_codegen_raise_exception);
+
+        AddResolved(il2cpp_vm_object_is_inst);
+        AddResolved(il2cpp_codegen_object_is_inst);
+        AddResolved(il2cpp_codegen_memory_barrier);
+        AddResolved(il2cpp_codegen_null_check);
+        AddResolved(il2cpp_codegen_atomic_compare_exchange);
+
+        AddResolved(il2cpp_codegen_write_barrier);
+
+        AddResolved(AddrPInvokeLookup);
+
+        void AddResolved(ulong address, [CallerArgumentExpression(nameof(address))] string name = "")
+        {
+            resolvedAddressSet.Add(address);
+            resolvedAddressMap[name] = address;
+        }
+    }
+}

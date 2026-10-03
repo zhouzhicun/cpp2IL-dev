@@ -1,0 +1,219 @@
+{
+  "architecture": "arm64",
+  "excluded_versions": {
+    "6000.6.3f1": "Changed runtime interface table schema; support deferred by user request."
+  },
+  "il2cpp_debug": 0,
+  "platform": "android",
+  "schema_version": 1,
+  "versions": {
+    "2017.4.40f1": {
+      "configuration_id": "shared-06d37ea21a5c72f1",
+      "header_sha256": "1b924757b20640efbf128ad57396848b96362a17f4ca3a7a294aae74f46615e9",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "06d37ea21a5c72f13794b6f87f7351d17a5c733d6dde3e85f614d6cf9a92ce7a"
+    },
+    "2018.1.9f2": {
+      "configuration_id": "shared-52ea074bd30efcfe",
+      "header_sha256": "ebafce9983456b0abeeff64cc34e69ca6f87e05676241e2dd0e972d991b31ecc",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "52ea074bd30efcfe344e714d105014adcec5bbf1ba10f8610cf25dcf789f4842"
+    },
+    "2018.2.21f1": {
+      "configuration_id": "shared-1c5032cc145cf13d",
+      "header_sha256": "813679d6c795af2dfb4c33e5c4b2dfee67c3e308c8785c13b96a9dd65c9eccb6",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "1c5032cc145cf13d50eb091cda7e517a72d988d626b34af4dfe0c980537ab6df"
+    },
+    "2018.3.14f1": {
+      "configuration_id": "shared-7a01c20b0d178a3a",
+      "header_sha256": "fafd85bf1e134340fa4197a91d8ed554250dfd5b61a8e9eb5844ef980eea58a8",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "7a01c20b0d178a3ad757a4cd0a41937abbe76560c6254da6ed151bd068106225"
+    },
+    "2018.4.36f1": {
+      "configuration_id": "shared-7a01c20b0d178a3a",
+      "header_sha256": "cf2f9f01daa74b576acb1c1fa306a0905604f8d61751ed32f75768d0cfcc7046",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "7a01c20b0d178a3ad757a4cd0a41937abbe76560c6254da6ed151bd068106225"
+    },
+    "2019.1.15f1": {
+      "configuration_id": "shared-39d3cf1e39b21333",
+      "header_sha256": "47c44b2bfae66e410f5d6bf7454a954f26d7b7cfa462c362bec1d9d2fd4a9e40",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "39d3cf1e39b2133379edd657d5cea5225b8c2aa10cacb9541f2d7ad8bf85ea16"
+    },
+    "2019.2.23f1": {
+      "configuration_id": "shared-39d3cf1e39b21333",
+      "header_sha256": "348984a7adb83b25bf29dc784183134a3361fc127a33a3640e0a76d3c7c35054",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "39d3cf1e39b2133379edd657d5cea5225b8c2aa10cacb9541f2d7ad8bf85ea16"
+    },
+    "2019.3.17f1": {
+      "configuration_id": "shared-39d3cf1e39b21333",
+      "header_sha256": "ac5e060096658356a8c11bda1502ab8a0ef032081d2d3ed4ac06407ebccda165",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "39d3cf1e39b2133379edd657d5cea5225b8c2aa10cacb9541f2d7ad8bf85ea16"
+    },
+    "2019.4.41f2": {
+      "configuration_id": "shared-ed01b0a72d05e3cd",
+      "header_sha256": "beb2a046937fcc3dbec607cb9d42f76dead4c690b02bb7b9210914623b8bb559",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "ed01b0a72d05e3cd576dce9f2671410b0fed3c023bb2097bd211e6b9578f71f2"
+    },
+    "2020.1.18f1": {
+      "configuration_id": "shared-39d3cf1e39b21333",
+      "header_sha256": "6923ee19a79bb6c2c0a59383945379d333183cef4f87b7d71739f6877b37edbf",
+      "metadata_majors": [
+        24
+      ],
+      "sha256": "39d3cf1e39b2133379edd657d5cea5225b8c2aa10cacb9541f2d7ad8bf85ea16"
+    },
+    "2020.2.8f1": {
+      "configuration_id": "shared-a2e220cfa4a9428d",
+      "header_sha256": "91db7fdf05d6f94e139d46ff442a265bb1ed21146578a166359b725bfe34082c",
+      "metadata_majors": [
+        27
+      ],
+      "sha256": "a2e220cfa4a9428db4a88a46fa5edffd3af8faa5afb14f3f12682dca8d1f2673"
+    },
+    "2020.3.49f1": {
+      "configuration_id": "shared-b20dedd15a62b2ee",
+      "header_sha256": "fae5f45f1239cb19218ffdd54a159c760b2885ad632af067235a311419f53231",
+      "metadata_majors": [
+        27
+      ],
+      "sha256": "b20dedd15a62b2ee5ae2ddadc787f4d2f3578857afe4a6e36279fc1c497dbf66"
+    },
+    "2021.1.29f1": {
+      "configuration_id": "shared-aa8a4d7a5c402781",
+      "header_sha256": "b3724e6faac60b157957b1961170177ff02bc7035b6ff7820634a67ca0e3f412",
+      "metadata_majors": [
+        27
+      ],
+      "sha256": "aa8a4d7a5c402781608b0ac9fbc555e6bbb467acb76ec0622e7544aaa5423fe6"
+    },
+    "2021.2.20f1": {
+      "configuration_id": "shared-3f01a287b62ac05a",
+      "header_sha256": "90ffc6bb302fceb633cfdaa43f16b1e5c0f50a725e3d5f0b54be08033ef212df",
+      "metadata_majors": [
+        29
+      ],
+      "sha256": "3f01a287b62ac05ae00808d5bf8312d28aa5c2a922baf9dd15fae6c7e48f40e7"
+    },
+    "2021.3.45f2": {
+      "configuration_id": "shared-3f01a287b62ac05a",
+      "header_sha256": "0313a1a811390060e0a1c38ecec16bf13f772552fe2e26568c8bb5bc56719b63",
+      "metadata_majors": [
+        31
+      ],
+      "sha256": "3f01a287b62ac05ae00808d5bf8312d28aa5c2a922baf9dd15fae6c7e48f40e7"
+    },
+    "2022.1.25f1": {
+      "configuration_id": "shared-802e9dd72ea22ea1",
+      "header_sha256": "b8038dc80065ff24b77b19bddb6392861d27c702985f13a33d9d6dc595e07941",
+      "metadata_majors": [
+        29
+      ],
+      "sha256": "802e9dd72ea22ea14c07c4d1b77b54d0b3ac8f909ea92d381dd61f8ddff5f296"
+    },
+    "2022.2.23f1": {
+      "configuration_id": "shared-6ae10fed024f316c",
+      "header_sha256": "44bc235111526372c49c99ca121ccbcd7f7f0e14cb3f0f342a51047ec1f0da14",
+      "metadata_majors": [
+        29
+      ],
+      "sha256": "6ae10fed024f316ca0a3451b3bdf1776b977adf30f19d785fa91fbf8f5f2910c"
+    },
+    "2022.3.62f3": {
+      "configuration_id": "shared-6ae10fed024f316c",
+      "header_sha256": "93f845f3dd5028aafce5226d50db8c53aa1f10d2c1b039463104a9a86aa8938a",
+      "metadata_majors": [
+        31
+      ],
+      "sha256": "6ae10fed024f316ca0a3451b3bdf1776b977adf30f19d785fa91fbf8f5f2910c"
+    },
+    "2023.1.22f1": {
+      "configuration_id": "shared-772d708e49c9c550",
+      "header_sha256": "ba5fbdf794a3e4958af542310dbbc9f6ea8b221afca655b2ad69324534f80a04",
+      "metadata_majors": [
+        29
+      ],
+      "sha256": "772d708e49c9c55017ef9d442eabb7fae6c047716ffa8aef68e5d6aacb1aec14"
+    },
+    "2023.2.22f1": {
+      "configuration_id": "shared-9ccc555c4f1b53ab",
+      "header_sha256": "ef492c3ca59af6c15b999dc522ef8b26d0405792dc60e4fa80e72c45b9e79170",
+      "metadata_majors": [
+        29
+      ],
+      "sha256": "9ccc555c4f1b53ab469ee36d55439e99ac1f29bc4e14df25ce0a88cef9beebca"
+    },
+    "6000.0.84f1": {
+      "configuration_id": "shared-9ccc555c4f1b53ab",
+      "header_sha256": "ef492c3ca59af6c15b999dc522ef8b26d0405792dc60e4fa80e72c45b9e79170",
+      "metadata_majors": [
+        31
+      ],
+      "sha256": "9ccc555c4f1b53ab469ee36d55439e99ac1f29bc4e14df25ce0a88cef9beebca"
+    },
+    "6000.1.17f1": {
+      "configuration_id": "shared-9ccc555c4f1b53ab",
+      "header_sha256": "ef492c3ca59af6c15b999dc522ef8b26d0405792dc60e4fa80e72c45b9e79170",
+      "metadata_majors": [
+        31
+      ],
+      "sha256": "9ccc555c4f1b53ab469ee36d55439e99ac1f29bc4e14df25ce0a88cef9beebca"
+    },
+    "6000.2.15f1": {
+      "configuration_id": "shared-9ccc555c4f1b53ab",
+      "header_sha256": "ef492c3ca59af6c15b999dc522ef8b26d0405792dc60e4fa80e72c45b9e79170",
+      "metadata_majors": [
+        31
+      ],
+      "sha256": "9ccc555c4f1b53ab469ee36d55439e99ac1f29bc4e14df25ce0a88cef9beebca"
+    },
+    "6000.3.25f1": {
+      "configuration_id": "shared-117df3fec92b19ac",
+      "header_sha256": "b94d456a38162c78549cdf996011d0e3d31fb7084874ac6cdce82ddf66d5d412",
+      "metadata_majors": [
+        39
+      ],
+      "sha256": "117df3fec92b19acf9c821dc7ac1461f8e91991f7b8f4ece387eedf832bc44b9"
+    },
+    "6000.4.12f1": {
+      "configuration_id": "shared-117df3fec92b19ac",
+      "header_sha256": "b94d456a38162c78549cdf996011d0e3d31fb7084874ac6cdce82ddf66d5d412",
+      "metadata_majors": [
+        39
+      ],
+      "sha256": "117df3fec92b19acf9c821dc7ac1461f8e91991f7b8f4ece387eedf832bc44b9"
+    },
+    "6000.5.11f1": {
+      "configuration_id": "shared-3fc8c53af0cdef7d",
+      "header_sha256": "199634e996c4a65856b8bd232f0c5209f05c51be83274b5d511ccc3fe5231fef",
+      "metadata_majors": [
+        107
+      ],
+      "sha256": "3fc8c53af0cdef7dcf834dac2e3eda9da38576a491497f58eec472e30e4e7f9f"
+    }
+  }
+}

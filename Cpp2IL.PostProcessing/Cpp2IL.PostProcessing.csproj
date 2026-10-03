@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <IlSpyDecompilerPath Condition="'$(IlSpyDecompilerPath)' == ''">/Users/cat/.dotnet/tools/.store/ilspycmd/10.1.1.8388/ilspycmd/10.1.1.8388/tools/net10.0/any/ICSharpCode.Decompiler.dll</IlSpyDecompilerPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cpp2IL.Core/Cpp2IL.Core.csproj" />
+    <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
+    <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
+    <Reference Include="ICSharpCode.Decompiler" HintPath="$(IlSpyDecompilerPath)" />
+  </ItemGroup>
+</Project>

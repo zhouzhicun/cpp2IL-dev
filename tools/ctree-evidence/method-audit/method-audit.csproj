@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <ItemGroup>
+    <Reference Include="../../../../0928/ctree-semantic/full-current/tools/cpp2il/*.dll" />
+    <Reference Include="ICSharpCode.Decompiler"><HintPath>/Users/cat/.dotnet/tools/.store/ilspycmd/10.1.1.8388/ilspycmd/10.1.1.8388/tools/net10.0/any/ICSharpCode.Decompiler.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

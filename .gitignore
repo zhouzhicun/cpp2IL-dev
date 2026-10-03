@@ -1,0 +1,26 @@
+
+packages/
+
+\.idea/
+.vscode/
+
+bin/
+obj/
+
+.vs/
+
+*.user
+
+launchsettings.json
+
+artifacts/
+
+.DS_Store
+
+__pycache__/
+*.pyc
+
+# Local binary and generated test inputs are not part of the source publication.
+TestFiles/
+Cpp2IL.Core.Tests/Fixtures/
+Cpp2IL.Plugin.OrbisPkg/Deps/
