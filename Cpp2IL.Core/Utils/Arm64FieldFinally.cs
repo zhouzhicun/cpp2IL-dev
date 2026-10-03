@@ -36,7 +36,8 @@ internal static class Arm64FieldFinally
         List<Arm64Instruction> code;
         try { code = Disassembler.Disassemble(method.RawBytes.ToArray(), frame.Start, new(true, true, false)).ToList(); }
         catch { return; }
-        var proof = Describe(code, frame, Name, (at, type) => Arm64ExceptionRethrowProof.Find(app, at, type) != null);
+        var proof = Describe(code, frame, Name, (at, type) => Arm64ExceptionRethrowProof.Find(app, at, type) != null,
+            at => Arm64ExceptionRuntimeProof.Find(app, at)?.Operation == NativeExceptionOperation.BeginCatchAndTerminate);
         Trace($"proof={proof}");
         if (proof == null) return;
         var calls = generated.Keys.Where(i => i.Address == proof.Call && i.IsCall).ToArray();
@@ -68,7 +69,7 @@ internal static class Arm64FieldFinally
     }
 
     internal static FieldFinallyProof? Describe(IReadOnlyList<Arm64Instruction> code, ElfUnwindIndex.Frame frame,
-        Func<ulong, string?> name, Func<ulong, ulong, bool> rethrow)
+        Func<ulong, string?> name, Func<ulong, ulong, bool> rethrow, Func<ulong, bool> isTerminate)
     {
         if (frame.ExceptionDataIssue != null || frame.ActionDataIssue != null || code.Count == 0
             || code[0].Address != frame.Start || (ulong)code.Count * 4 != frame.End - frame.Start
@@ -100,7 +101,8 @@ internal static class Arm64FieldFinally
             || h[10].BranchTarget != h[13].Address
             || h[12].Mnemonic != Arm64Mnemonic.CBNZ || h[12].Op0Reg != ex || Target(h[12]) != h[14].Address
             || h[13].Mnemonic != Arm64Mnemonic.BL || !Move(h[14], Arm64Register.X0, ex)
-            || h[15].Mnemonic != Arm64Mnemonic.BL || h[15].BranchTarget != h[8].BranchTarget || h[16].Mnemonic != Arm64Mnemonic.BL) return null;
+            || h[15].Mnemonic != Arm64Mnemonic.BL || h[15].BranchTarget != h[8].BranchTarget || h[16].Mnemonic != Arm64Mnemonic.BL
+            || !isTerminate(h[16].BranchTarget)) return null;
         // All native regions are accounted for; the secondary entries remain diagnostic-only.
         if (regions[1].Action != 0 || regions[1].Start != h[4].Address || regions[1].End != h[5].Address
             || regions[1].LandingPad != h[11].Address || regions[2].Start != h[14].Address

@@ -26,10 +26,10 @@ public class Arm64FieldFinallyTests
         ActionChains = new Dictionary<ulong,IReadOnlyList<ElfUnwindIndex.ExceptionAction>>
         { [3] = [new(0,1,0,0x9000),new(0,0,0,null)], [5] = [new(0,2,0,0)] }
     };
-    private static FieldFinallyProof? Prove(uint[] words, ElfUnwindIndex.Frame? frame = null, bool allowRethrow = true)
+    private static FieldFinallyProof? Prove(uint[] words, ElfUnwindIndex.Frame? frame = null, bool allowRethrow = true, bool allowTerminate = true)
         => Arm64FieldFinally.Describe(Disassembler.Disassemble(words.SelectMany(BitConverter.GetBytes).ToArray(),0x1000,new(true,true,false)).ToList(),
             frame ?? Frame(), a => a switch { 0x3000 => "__cxa_begin_catch", 0x4000 => "__cxa_end_catch", _ => null },
-            (a,t) => allowRethrow && a == 0x5000 && t == 0x9000);
+            (a,t) => allowRethrow && a == 0x5000 && t == 0x9000, a => allowTerminate && a == 0x7000);
 
     [TestCase(false,8)] [TestCase(true,1)]
     public void MatchesFieldIdentityWidthAndAllCleanupCopies(bool small, int bytes)
@@ -57,6 +57,7 @@ public class Arm64FieldFinallyTests
     [Test] public void RejectsIncompleteLsdaAndUnknownRethrow()
     {
         Assert.That(Prove(Body(), allowRethrow:false), Is.Null);
+        Assert.That(Prove(Body(), allowTerminate:false), Is.Null);
         Assert.That(Prove(Body(), Frame() with { ActionDataIssue = "bad action" }), Is.Null);
         Assert.That(Prove(Body(), Frame() with { CallSites = Frame().CallSites.Take(2).ToArray() }), Is.Null);
         Assert.That(Prove(Body()[..25]), Is.Null);

@@ -9,7 +9,7 @@ using Disarm.InternalDisassembly;
 
 namespace Cpp2IL.Core.Utils;
 
-internal enum NativeHelperKind { Unknown, ArrayElementTypeGuard, AtomicCompareExchange, ReflectionMethodObject, AtomicAcquireRelease }
+internal enum NativeHelperKind { Unknown, ArrayElementTypeGuard, AtomicCompareExchange, ReflectionMethodObject, AtomicAcquireRelease, ExceptionRuntime }
 internal enum NativeAtomicOrdering { AcquireRelease, SequentiallyConsistent }
 internal sealed record NativeAtomicEffects(int LocationArgument, int ReplacementArgument, int ComparandArgument,
     int AccessBytes, NativeAtomicOrdering Ordering, bool GcWriteBarrier)
@@ -26,6 +26,7 @@ internal sealed record NativeHelperSummary(NativeCallPrototype Prototype, IReadO
     internal int? AtomicAccessBytes { get; init; }
     internal NativeAtomicEffects? AtomicEffects { get; init; }
     internal IReadOnlyList<ulong> Dependencies { get; init; } = Array.Empty<ulong>();
+    internal ExceptionRuntimeProof? ExceptionEffects { get; init; }
 }
 
 internal static class Arm64NativeHelperSummary
@@ -36,8 +37,20 @@ internal static class Arm64NativeHelperSummary
     internal static NativeHelperSummary? Find(ApplicationAnalysisContext app, ulong address)
     {
         if (app.MethodsByAddress.ContainsKey(address)) return null;
-        return Cache.GetValue(app, _ => new NativeHelperSemanticCache()).Resolve(address, RuntimeLayoutContract.Get(app), a => Describe(Read(a, 17), Read, Name,
-            RuntimeLayoutContract.Get(app)?.MethodDeclaringTypeOffset, child => Find(app, child), ReadWord));
+        return Cache.GetValue(app, _ => new NativeHelperSemanticCache()).Resolve(address, RuntimeLayoutContract.Get(app), a =>
+        {
+            var body = Read(a, 17);
+            // Cheap native prefix filter before asking for a complete FDE and ABI proof.
+            // All other call sites retain their existing analysis cost.
+            if (body.Count >= 3 && body[0].Mnemonic == Arm64Mnemonic.STR && body[0].Op0Reg == Arm64Register.X30
+                && body[1].Mnemonic == Arm64Mnemonic.BL && body[2].Mnemonic == Arm64Mnemonic.BL
+                && Arm64ExceptionRuntimeProof.Find(app, a) is { Operation: NativeExceptionOperation.BeginCatchAndTerminate } proof)
+                return new NativeHelperSummary(new("__clang_call_terminate", NativeAbiType.Void, NativeAbiType.Pointer),
+                    proof.EvidenceAddresses, NativeHelperKind.ExceptionRuntime)
+                { ExceptionEffects = proof, Dependencies = [body[1].BranchTarget, body[2].BranchTarget] };
+            return Describe(body, Read, Name, RuntimeLayoutContract.Get(app)?.MethodDeclaringTypeOffset,
+                child => Find(app, child), ReadWord);
+        });
 
         uint? ReadWord(ulong at)
         {

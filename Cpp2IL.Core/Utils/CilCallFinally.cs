@@ -28,9 +28,13 @@ internal static class CilCallFinally
             || !callGroup.Select((i, n) => ReferenceEquals(instructions[first + n], i)).All(x => x)
             || cleanFirst + cleanup.Count > instructions.Count
             || !cleanup.Select((i, n) => ReferenceEquals(instructions[cleanFirst + n], i)).All(x => x)) return false;
+        // Moving cleanup across even a balanced expression can reorder observable reads,
+        // writes or exceptions. Padding is harmless only when no other path enters it.
+        var gap = instructions.Skip(last + 1).Take(cleanFirst - last - 1).ToArray();
+        if (gap.Any(i => i.OpCode != CilOpCodes.Nop) || !HasEmptyEntryStack(body, callGroup[0])) return false;
         // Straight-line, individually balanced ISIL emission. No branch may enter its middle
         // or the old cleanup: those paths would bypass argument capture or execute cleanup twice.
-        var interior = new HashSet<CilInstruction>(callGroup.Skip(1).Concat(cleanup),
+        var interior = new HashSet<CilInstruction>(callGroup.Skip(1).Concat(gap).Concat(cleanup),
             (IEqualityComparer<CilInstruction>)ReferenceEqualityComparer.Instance);
         foreach (var i in instructions)
         {
@@ -85,6 +89,53 @@ internal static class CilCallFinally
             for (var n = 0; n < instructions.Count; n++) if (ReferenceEquals(instructions[n], wanted)) return n;
             return -1;
         }
+    }
+
+    private static bool HasEmptyEntryStack(CilMethodBody body, CilInstruction entry)
+    {
+        var code = body.Instructions;
+        var indices = new Dictionary<CilInstruction, int>(ReferenceEqualityComparer.Instance);
+        for (var n = 0; n < code.Count; n++)
+            if (!indices.TryAdd(code[n], n)) return false;
+        if (!indices.TryGetValue(entry, out var wanted) || code.Count == 0) return false;
+        var heights = new Dictionary<int, int>();
+        var pending = new Queue<(int Index, int Height)>();
+        pending.Enqueue((0, 0));
+        while (pending.TryDequeue(out var state))
+        {
+            var (index, height) = state;
+            if (index < 0 || index >= code.Count) return false;
+            if (heights.TryGetValue(index, out var prior))
+            {
+                if (prior != height) return false;
+                continue;
+            }
+            heights.Add(index, height);
+            var i = code[index];
+            var pop = i.GetStackPopCount(body); var push = i.GetStackPushCount();
+            if (pop < 0 || push < 0 || height < pop || i.OpCode == CilOpCodes.Jmp) return false;
+            var after = height - pop + push;
+            if (i.OpCode == CilOpCodes.Leave || i.OpCode == CilOpCodes.Leave_S) after = 0;
+            if (i.OpCode.FlowControl is CilFlowControl.Branch or CilFlowControl.ConditionalBranch)
+            {
+                var labels = i.Operand is ICilLabel label ? new[] { label }
+                    : i.Operand is IList<ICilLabel> targets ? targets.ToArray() : null;
+                if (labels == null) return false;
+                foreach (var target in labels)
+                {
+                    if (target is not CilInstructionLabel { Instruction: { } instruction }
+                        || !indices.TryGetValue(instruction, out var next)) return false;
+                    pending.Enqueue((next, after));
+                }
+                if (i.OpCode.FlowControl == CilFlowControl.Branch) continue;
+            }
+            else if (i.OpCode.FlowControl is CilFlowControl.Return or CilFlowControl.Throw) continue;
+            else if (i.OpCode.FlowControl is not (CilFlowControl.Next or CilFlowControl.Call or CilFlowControl.Break)) return false;
+            pending.Enqueue((index + 1, after));
+        }
+        // A balanced emission group alone says nothing about values left underneath it.
+        // A leave would silently discard those values, including on otherwise valid IL.
+        return heights.TryGetValue(wanted, out var incoming) && incoming == 0;
     }
 
     private static bool Balanced(IReadOnlyList<CilInstruction> group, CilMethodBody body)
