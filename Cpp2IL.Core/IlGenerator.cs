@@ -324,11 +324,12 @@ public static class IlGenerator
             branchInstruction.Operand = new CilInstructionLabel(target);
         }
 
+        Arm64FieldFinally.Apply(context, definition, instructionMap);
         NativeSourceMap.Capture(context, instructionMap);
 
         // Add analysis warnings
         var instructions = body.Instructions;
-        // The current normal-CFG emitter has no proven translation of native exception regions.
+        // The emitter does not yet cover all native exception regions, even after a partial finally recovery.
         // A clean normal path must not hide a discarded catch/finally. Put this diagnostic at
         // entry so ILSpy cannot drop it as unreachable text appended after the last return.
         var exceptionIssue = NativeExceptionDiagnostics.Describe(context);

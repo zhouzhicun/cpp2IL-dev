@@ -20,6 +20,7 @@ public sealed class ElfUnwindIndex
         public bool IsCleanup => TypeFilter == 0;
         public bool IsCatchAll => TypeFilter > 0 && TypeInfo == 0;
     }
+    public sealed record ExceptionPersonality(ulong Address, ulong IndirectSlot, string? Issue);
     private static readonly IReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>> EmptyActions =
         new ReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>>(new Dictionary<ulong, IReadOnlyList<ExceptionAction>>());
     public sealed record Frame(ulong RecordAddress, ulong Start, ulong End, ulong Lsda,
@@ -29,10 +30,11 @@ public sealed class ElfUnwindIndex
         // separate: an unreadable action must not erase already validated call-site edges.
         public IReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>> ActionChains { get; init; } = EmptyActions;
         public string? ActionDataIssue { get; init; }
+        public ExceptionPersonality? Personality { get; init; }
     }
     private sealed record ExceptionTable(IReadOnlyList<CallSite> Sites,
         IReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>> Actions, string? ActionIssue);
-    private sealed record Cie(byte PointerEncoding, byte LsdaEncoding, bool Augmented);
+    private sealed record Cie(byte PointerEncoding, byte LsdaEncoding, bool Augmented, ExceptionPersonality? Personality);
     public IReadOnlyList<Frame> Frames { get; }
     public IReadOnlyList<string> Issues { get; }
     private readonly ulong[] _maxEnds;
@@ -146,7 +148,7 @@ public sealed class ElfUnwindIndex
                     }
                     catch (Exception e) when (e is FormatException or OverflowException) { lsdaIssue = e.Message; }
                     frames.Add(new(section.Address + (ulong)(record - section.Raw), start, start + size, lsda, sites, lsdaIssue)
-                    { ActionChains = table?.Actions ?? EmptyActions, ActionDataIssue = table?.ActionIssue });
+                    { ActionChains = table?.Actions ?? EmptyActions, ActionDataIssue = table?.ActionIssue, Personality = cie.Personality });
                 }
             }
             catch (Exception e) when (e is FormatException or OverflowException)
@@ -167,7 +169,8 @@ public sealed class ElfUnwindIndex
         if (version == 4 && (r.Byte() != 8 || r.Byte() != 0)) throw new FormatException("unsupported address/segment size");
         r.Uleb(); r.Sleb(); if (version == 1) r.Byte(); else r.Uleb();
         byte pointer = 0, lsda = 0xff;
-        if (augmentation.Length == 0) return new(pointer, lsda, false);
+        ExceptionPersonality? personality = null;
+        if (augmentation.Length == 0) return new(pointer, lsda, false, null);
         if (augmentation[0] != 'z') throw new FormatException("unsupported non-z augmentation");
         var end = r.BoundedEnd(r.Uleb());
         var aug = r; aug.End = end;
@@ -176,12 +179,26 @@ public sealed class ElfUnwindIndex
             {
                 case 'L': lsda = aug.Byte(); break;
                 case 'R': pointer = aug.Byte(); break;
-                case 'P': var encoding = aug.Byte(); aug.Pointer((byte)(encoding & 0x7f)); break; // personality identity not needed for coverage
+                case 'P':
+                    var encoding = aug.Byte();
+                    var indirect = aug;
+                    var encoded = aug.Pointer((byte)(encoding & 0x7f));
+                    if ((encoding & 0x80) == 0) personality = new(encoded, 0, null);
+                    else
+                    {
+                        // A dynamic import may remain zero in the relocated image. Retain its GOT
+                        // slot so the caller can resolve the symbol. Missing optional identity must
+                        // never discard otherwise valid FDE coverage.
+                        try { personality = new(indirect.Pointer(encoding), encoded, null); }
+                        catch (Exception e) when (e is FormatException or OverflowException)
+                        { personality = new(0, encoded, e.Message); }
+                    }
+                    break;
                 case 'S': break;
                 default: throw new FormatException("unsupported CIE augmentation " + c);
             }
         if (pointer == 0xff) throw new FormatException("omitted FDE pointer");
-        return new(pointer, lsda, true);
+        return new(pointer, lsda, true, personality);
     }
 
     private static ExceptionTable ReadLsda(ReadOnlySpan<byte> bytes, IReadOnlyList<Region> regions, ulong address, ulong start, ulong end)

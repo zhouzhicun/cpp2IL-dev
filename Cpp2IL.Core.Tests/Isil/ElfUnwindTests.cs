@@ -36,6 +36,30 @@ public class ElfUnwindTests
         return image;
     }
 
+    [TestCase(false, false)] [TestCase(true, false)] [TestCase(true, true)]
+    public void PersonalityIdentityPreservesIndirectSlotAndDoesNotEraseCoverage(bool indirect, bool unmapped)
+    {
+        var image = Image();
+        // zPLR CIE is 28 bytes; the following FDE is 24 bytes.
+        byte[] cie = [24,0,0,0, 0,0,0,0, 1,(byte)'z',(byte)'P',(byte)'L',(byte)'R',0,1,0x7c,30,7,
+            (byte)(indirect ? 0x9b : 0x1b),0,0,0,0,0x1b,0x1b,0,0,0];
+        cie.CopyTo(image, 0);
+        var encoded = indirect ? (unmapped ? 0x3000 : 0x20c0) : 0x2040;
+        BitConverter.GetBytes(encoded - 0x1013).CopyTo(image, 19);
+        BitConverter.GetBytes(0x2040UL).CopyTo(image, 448);
+        BitConverter.GetBytes(20).CopyTo(image, 28);
+        BitConverter.GetBytes(32).CopyTo(image, 32);
+        BitConverter.GetBytes(0x2000 - 0x1024).CopyTo(image, 36);
+        BitConverter.GetBytes(0xb4).CopyTo(image, 40);
+        image[44] = 4; BitConverter.GetBytes(0x1080 - 0x102d).CopyTo(image, 45);
+        var frame = ElfUnwindIndex.Parse(image,
+            [new(".eh_frame",0x1000,0,52,false),new(".gcc_except_table",0x1080,128,64,false),new("code",0x2000,256,256,true)]).Frames.Single();
+        Assert.That(frame.End, Is.EqualTo(0x20b4UL)); Assert.That(frame.CallSites, Has.Count.EqualTo(1));
+        Assert.That(frame.Personality!.Address, Is.EqualTo(unmapped ? 0UL : 0x2040UL));
+        Assert.That(frame.Personality.IndirectSlot, Is.EqualTo(indirect ? (ulong)encoded : 0UL));
+        Assert.That(frame.Personality.Issue == null, Is.EqualTo(!unmapped));
+    }
+
     [Test] public void TypedCatchChainPreservesItsBackwardCleanupLink()
     {
         var frame = Parse(CatchImage()).Frames.Single();
