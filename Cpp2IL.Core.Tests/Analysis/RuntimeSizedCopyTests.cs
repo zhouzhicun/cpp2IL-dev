@@ -50,6 +50,49 @@ public class RuntimeSizedCopyTests
     }
 
     [Test]
+    public void ArrayStrideRetainsItsElementTypeAcrossClosedInstantiations()
+    {
+        var (method, t) = Make();
+        RuntimeLayoutContract.Attach(_app, new Dictionary<string, int> { ["Il2CppClass.element_size"] = 0x104 });
+        method.ReturnType = _app.SystemTypes.SystemUInt32Type;
+        var array = new SzArrayTypeAnalysisContext(t);
+        var owner = Local("arrayClass", new RuntimeClassTypeAnalysisContext(array, _app.Assemblies.First()));
+        var size = Local("size"); method.Locals.AddRange([owner, size]);
+        var load = new Instruction(0, OpCode.Move, size, new MemoryOperand(owner, addend: 0x104))
+            { MemoryAccessSize = 4, NativeMemoryAccess = new(4, 32, false, false, false), Address = 0x1234 };
+        method.ControlFlowGraph = new([load, new(1, OpCode.Return, size)]);
+        Assert.That(RuntimeTypeSizeRecovery.Run(method), Is.True);
+        Assert.That(load.Operands[1], Is.EqualTo(new RuntimeTypeSize(t)));
+        Assert.That(load.Address, Is.EqualTo(0x1234));
+        Assert.That(RuntimeTypeSizeRecovery.Run(method), Is.False);
+        var run = new AggregateExecutionHarness(_app).Emit(method).GetMethod("Run")!;
+        foreach (var (type, expected) in new[] { (typeof(byte), 1u), (typeof(int), 4u), (typeof(Guid), 16u),
+                     (typeof(string), (uint)IntPtr.Size), (typeof(object[]), (uint)IntPtr.Size) })
+            Assert.That(run.MakeGenericMethod(type).Invoke(null, null), Is.EqualTo(expected), type.FullName);
+    }
+
+    [TestCase("not-array")] [TestCase("instance")] [TestCase("wide")] [TestCase("signed")]
+    [TestCase("ordered")] [TestCase("floating")] [TestCase("index")] [TestCase("offset")]
+    [TestCase("missing-layout")]
+    public void ArrayStrideRejectsUnprovedRuntimeAccess(string variant)
+    {
+        var (method, t) = Make();
+        RuntimeLayoutContract.Attach(_app, new Dictionary<string, int>
+            { [variant == "missing-layout" ? "Il2CppClass.stack_slot_size" : "Il2CppClass.element_size"] = variant == "missing-layout" ? 0xFC : 0x104 });
+        var array = new SzArrayTypeAnalysisContext(t);
+        TypeAnalysisContext represented = variant == "not-array" ? t : array;
+        var owner = Local("arrayClass", variant == "instance" ? array : new RuntimeClassTypeAnalysisContext(represented, _app.Assemblies.First()));
+        var load = new Instruction(0, OpCode.Move, Local("size"), new MemoryOperand(owner,
+            variant == "index" ? Local("index") : null, variant == "offset" ? 0x108 : 0x104))
+            { MemoryAccessSize = variant == "wide" ? 8 : 4,
+                NativeMemoryAccess = new(variant == "wide" ? 8 : 4, variant == "wide" ? 64 : 32,
+                    variant == "signed", variant == "floating", variant == "ordered") };
+        method.ControlFlowGraph = new([load, new(1, OpCode.Return)]);
+        Assert.That(RuntimeTypeSizeRecovery.Run(method), Is.False);
+        Assert.That(load.Operands[1], Is.TypeOf<MemoryOperand>());
+    }
+
+    [Test]
     public void RecoveredOperationExecutesForReferenceAndSeveralValueSizes([Values("memcpy", "memmove", "memset")] string operation, [Values] bool mutateSource)
     {
         var (method, t) = Make();
