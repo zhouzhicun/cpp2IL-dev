@@ -25,6 +25,87 @@ public class ElfUnwindTests
     private static ElfUnwindIndex Parse(byte[] b) => ElfUnwindIndex.Parse(b,
         [new(".eh_frame",0x1000,0,44,false),new(".gcc_except_table",0x1080,128,64,false),new("code",0x2000,256,256,true)]);
 
+    private static byte[] CatchImage(byte action = 3)
+    {
+        var image = Image();
+        // typeBase raw=160; call table ends at 138; action 3 links backwards to cleanup 1.
+        byte[] lsda = [0xff, 3, 29, 1, 5, 0x10, 0x20, 0xa0, 1, action, 0, 0, 1, 0x7d, 2, 0];
+        lsda.CopyTo(image, 128);
+        BitConverter.GetBytes(0x20c0U).CopyTo(image, 156); // RTTI index 1
+        BitConverter.GetBytes(0U).CopyTo(image, 152); // RTTI index 2: catch-all
+        return image;
+    }
+
+    [Test] public void TypedCatchChainPreservesItsBackwardCleanupLink()
+    {
+        var frame = Parse(CatchImage()).Frames.Single();
+        Assert.That(frame.ExceptionDataIssue, Is.Null); Assert.That(frame.ActionDataIssue, Is.Null);
+        var chain = frame.ActionChains[3];
+        Assert.That(chain.Select(a => a.TypeFilter), Is.EqualTo(new long[] { 1, 0 }));
+        Assert.That(chain[0].Address, Is.EqualTo(0x108cUL));
+        Assert.That(chain[0].TypeInfo, Is.EqualTo(0x20c0UL));
+        Assert.That(chain[0].NextDisplacement, Is.EqualTo(-3));
+        Assert.That(chain[1].Address, Is.EqualTo(0x108aUL));
+        Assert.That(chain[1].IsCleanup, Is.True); Assert.That(chain[1].TypeInfo, Is.Null);
+    }
+
+    [Test] public void ZeroTypeEntryIsCatchAllNotCleanupOrMissingMetadata()
+    {
+        var frame = Parse(CatchImage(5)).Frames.Single();
+        Assert.That(frame.ActionDataIssue, Is.Null);
+        var action = frame.ActionChains[5].Single();
+        Assert.That(action.TypeFilter, Is.EqualTo(2));
+        Assert.That(action.TypeInfo, Is.EqualTo(0UL)); Assert.That(action.IsCatchAll, Is.True);
+        Assert.That(action.IsCleanup, Is.False);
+    }
+
+    [Test] public void EncodedRttiPointerResolvesThroughItsIndirectStorage()
+    {
+        var image = CatchImage(); image[129] = 0x9b; // indirect pcrel sdata4
+        BitConverter.GetBytes(0x20c0 - 0x109c).CopyTo(image, 156);
+        BitConverter.GetBytes(0x20d0UL).CopyTo(image, 448);
+        var frame = Parse(image).Frames.Single();
+        Assert.That(frame.ActionDataIssue, Is.Null);
+        Assert.That(frame.ActionChains[3][0].TypeInfo, Is.EqualTo(0x20d0UL));
+    }
+
+    [TestCase(141, 0x7f)] // action 3 links to itself
+    [TestCase(141, 0x3f)] // action link escapes the LSDA type base
+    [TestCase(130, 12)] // indexed type entry overlaps the action records
+    [TestCase(129, 1)] // variable-width entries cannot be reverse indexed
+    [TestCase(140, 0x3f)] // oversized positive SLEB128 type-table index (0x7f encodes -1)
+    public void InvalidActionsDoNotEraseProvenCallSiteOrFdeRanges(int offset, byte value)
+    {
+        var image = CatchImage(); image[offset] = value;
+        var frame = Parse(image).Frames.Single();
+        Assert.That(frame.End, Is.EqualTo(0x20b4UL));
+        Assert.That(frame.ExceptionDataIssue, Is.Null);
+        Assert.That(frame.CallSites.Single().LandingPad, Is.EqualTo(0x20a0UL));
+        Assert.That(frame.ActionDataIssue, Is.Not.Null); Assert.That(frame.ActionChains, Is.Empty);
+    }
+
+    [Test] public void ExceptionSpecificationSelectorIsNotInventedAsManagedCatchType()
+    {
+        var image = CatchImage(); image[140] = 0x7f; image[141] = 0;
+        var frame = Parse(image).Frames.Single();
+        Assert.That(frame.ActionDataIssue, Is.Null);
+        var action = frame.ActionChains[3].Single();
+        Assert.That(action.TypeFilter, Is.EqualTo(-1)); Assert.That(action.TypeInfo, Is.Null);
+        Assert.That(action.IsCleanup, Is.False); Assert.That(action.IsCatchAll, Is.False);
+    }
+
+    [Test] public void ExplicitLandingPadBaseAppliesToBothProtectedRangeAndLandingAddress()
+    {
+        var image = Image();
+        byte[] lsda = [0, 8, 0x20, 0, 0, 0, 0, 0, 0, 0xff, 1, 5, 0x10, 0x20, 0xa0, 1, 0];
+        lsda.CopyTo(image, 128);
+        var frame = Parse(image).Frames.Single();
+        Assert.That(frame.ExceptionDataIssue, Is.Null);
+        Assert.That(frame.CallSites.Single().Start, Is.EqualTo(0x2018UL));
+        Assert.That(frame.CallSites.Single().End, Is.EqualTo(0x2038UL));
+        Assert.That(frame.CallSites.Single().LandingPad, Is.EqualTo(0x20a8UL));
+    }
+
     [Test]
     public void ThrowHelperScanCannotBorrowAnAdjacentHelpersExceptionString()
     {

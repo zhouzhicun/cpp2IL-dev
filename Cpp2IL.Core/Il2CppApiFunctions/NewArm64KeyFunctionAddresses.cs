@@ -86,36 +86,22 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
 
     protected override ulong GetObjectIsInstFromSystemType()
     {
-        Logger.Verbose("\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
-        var typeIsInstanceOfType = ReflectionCache.GetType("Type", "System")?.Methods?.FirstOrDefault(m => m.Name == "IsInstanceOfType");
-        if (typeIsInstanceOfType == null)
+        // System.Type's virtual implementation can call Object.GetType and dispatch IsAssignableFrom.
+        // The runtime handle's named icall is the actual Object::IsInst wrapper.
+        var candidates = _appContext.SystemTypes.SystemObjectType.DeclaringAssembly.Types
+            .Where(t => t.FullName == "System.RuntimeTypeHandle").SelectMany(t => t.Methods)
+            .Where(m => m.Name == "IsInstanceOfType" && m.IsStatic && m.ReturnType.FullName == "System.Boolean"
+                && m.Parameters.Count == 2 && m.Parameters[0].ParameterType.FullName == "System.RuntimeType"
+                && m.Parameters[1].ParameterType.FullName == "System.Object").ToArray();
+        if (candidates.Length != 1 || candidates[0].UnderlyingPointer == 0) return 0;
+        var result = Arm64ObjectIsInstAnchor.Find(candidates[0].UnderlyingPointer, address =>
         {
-            Logger.VerboseNewline("Type or method not found, aborting.");
-            return 0;
-        }
-
-        //IsInstanceOfType is a very simple ICall, that looks like this:
-        //  Il2CppClass* klass = vm::Class::FromIl2CppType(type->type.type);
-        //  return il2cpp::vm::Object::IsInst(obj, klass) != NULL;
-        //The last call is to Object::IsInst
-
-        Logger.Verbose($"IsInstanceOfType found at 0x{typeIsInstanceOfType.MethodPointer:X}...");
-        // It's a metadata-named method, so the boundary prober knows its real extent; the class-init and metadata-init
-        // calls it may also make are already-known key functions and must not be mistaken for IsInst
-        var instructions = NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(_appContext, typeIsInstanceOfType.MethodPointer);
-
-        var lastCall = instructions.LastOrDefault(i => i.Mnemonic == Arm64Mnemonic.BL && !IsKeyFunctionAddress(i.BranchTarget)
-            && i.BranchTarget != il2cpp_codegen_runtime_class_init && i.BranchTarget != il2cpp_codegen_initialize_runtime_metadata
-            && i.BranchTarget != il2cpp_codegen_initialize_method && i.BranchTarget != il2cpp_runtime_class_init_actual);
-
-        if (lastCall.Mnemonic == Arm64Mnemonic.INVALID)
-        {
-            Logger.VerboseNewline("Method does not match expected signature. Aborting.");
-            return 0;
-        }
-
-        Logger.VerboseNewline($"Success. IsInst found at 0x{lastCall.BranchTarget:X}");
-        return lastCall.BranchTarget;
+            var boundary = Arm64FunctionBoundaryProber.GetOrCreate(_appContext).Probe(address);
+            if (boundary.Start != address || boundary.End <= address || boundary.End - address > 256) return [];
+            return NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(_appContext, address);
+        });
+        Logger.VerboseNewline($"\tIsInst from RuntimeTypeHandle contract: 0x{result:X}");
+        return result;
     }
 
     protected override ulong FindMemoryBarrier()
@@ -233,45 +219,9 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
 
     protected override ulong GetObjectIsInstFromCastPattern()
     {
-        // bl X ; cbz/cbnz x0 ... ; bl <noreturn>   within a few instructions: X is IsInst and the noreturn is the raiser
-        var noReturn = Cpp2IL.Core.Utils.Arm64FunctionBoundaryProber.GetOrCreate(_appContext).NoReturnTargets;
-        if (noReturn.Count == 0)
-            return 0;
-
-        var disassembly = DisassembleTextSection();
-        var counts = new Dictionary<ulong, int>();
-
-        for (var i = 0; i + 1 < disassembly.Count; i++)
-        {
-            var call = disassembly[i];
-            if (call.Mnemonic != Arm64Mnemonic.BL)
-                continue;
-
-            var test = disassembly[i + 1];
-            if (test.Mnemonic is not (Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ) || test.Op0Reg is not (Arm64Register.X0 or Arm64Register.W0))
-                continue;
-
-            var raises = false;
-            for (var j = i + 2; j < disassembly.Count && j <= i + 8; j++)
-            {
-                var insn = disassembly[j];
-                if (insn.Mnemonic == Arm64Mnemonic.BL && noReturn.Contains(insn.BranchTarget))
-                {
-                    raises = true;
-                    break;
-                }
-            }
-
-            if (raises)
-                counts[call.BranchTarget] = counts.GetValueOrDefault(call.BranchTarget) + 1;
-        }
-
-        if (counts.Count == 0)
-            return 0;
-
-        var best = counts.MaxBy(kv => kv.Value);
-        Logger.VerboseNewline($"\tIsInst by castclass pattern: 0x{best.Key:X} ({best.Value} sites)");
-        return best.Value >= 10 ? best.Key : 0;
+        // Null-return checks followed by a raiser also occur after runtime invocation and allocation.
+        // Frequency cannot prove identity and must not overwrite the metadata-anchored result.
+        return 0;
     }
 
     protected override ulong FindFunctionThisIsAThunkOf(ulong thunkPtr, bool prioritiseCall = false)

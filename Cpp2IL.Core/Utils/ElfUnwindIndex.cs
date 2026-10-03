@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Linq;
 using LibCpp2IL.Elf;
 using Cpp2IL.Core.Model.Contexts;
@@ -14,8 +15,23 @@ public sealed class ElfUnwindIndex
     {
         public bool IsCleanupOnly => LandingPad != 0 && Action == 0;
     }
+    public sealed record ExceptionAction(ulong Address, long TypeFilter, long NextDisplacement, ulong? TypeInfo)
+    {
+        public bool IsCleanup => TypeFilter == 0;
+        public bool IsCatchAll => TypeFilter > 0 && TypeInfo == 0;
+    }
+    private static readonly IReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>> EmptyActions =
+        new ReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>>(new Dictionary<ulong, IReadOnlyList<ExceptionAction>>());
     public sealed record Frame(ulong RecordAddress, ulong Start, ulong End, ulong Lsda,
-        IReadOnlyList<CallSite> CallSites, string? ExceptionDataIssue);
+        IReadOnlyList<CallSite> CallSites, string? ExceptionDataIssue)
+    {
+        // These are C++ ABI actions and RTTI pointers, not C# catch types. Keep failures
+        // separate: an unreadable action must not erase already validated call-site edges.
+        public IReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>> ActionChains { get; init; } = EmptyActions;
+        public string? ActionDataIssue { get; init; }
+    }
+    private sealed record ExceptionTable(IReadOnlyList<CallSite> Sites,
+        IReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>> Actions, string? ActionIssue);
     private sealed record Cie(byte PointerEncoding, byte LsdaEncoding, bool Augmented);
     public IReadOnlyList<Frame> Frames { get; }
     public IReadOnlyList<string> Issues { get; }
@@ -111,6 +127,7 @@ public sealed class ElfUnwindIndex
                         throw new FormatException("invalid executable FDE range");
                     ulong lsda = 0;
                     IReadOnlyList<CallSite> sites = []; string? lsdaIssue = null;
+                    ExceptionTable? table = null;
                     // Optional exception data can fail without erasing already proven coverage. Otherwise a
                     // malformed overlapping FDE would disappear and falsely make another range unambiguous.
                     try
@@ -121,10 +138,15 @@ public sealed class ElfUnwindIndex
                             var aug = new Reader(bytes, regions, section, r.Position, augEnd);
                             if (cie.LsdaEncoding != 0xff) lsda = aug.Pointer(cie.LsdaEncoding, start);
                         }
-                        if (lsda != 0) sites = ReadLsda(bytes, regions, lsda, start, start + size);
+                        if (lsda != 0)
+                        {
+                            table = ReadLsda(bytes, regions, lsda, start, start + size);
+                            sites = table.Sites;
+                        }
                     }
                     catch (Exception e) when (e is FormatException or OverflowException) { lsdaIssue = e.Message; }
-                    frames.Add(new(section.Address + (ulong)(record - section.Raw), start, start + size, lsda, sites, lsdaIssue));
+                    frames.Add(new(section.Address + (ulong)(record - section.Raw), start, start + size, lsda, sites, lsdaIssue)
+                    { ActionChains = table?.Actions ?? EmptyActions, ActionDataIssue = table?.ActionIssue });
                 }
             }
             catch (Exception e) when (e is FormatException or OverflowException)
@@ -162,7 +184,7 @@ public sealed class ElfUnwindIndex
         return new(pointer, lsda, true);
     }
 
-    private static List<CallSite> ReadLsda(ReadOnlySpan<byte> bytes, IReadOnlyList<Region> regions, ulong address, ulong start, ulong end)
+    private static ExceptionTable ReadLsda(ReadOnlySpan<byte> bytes, IReadOnlyList<Region> regions, ulong address, ulong start, ulong end)
     {
         var fileLength = bytes.Length;
         var section = regions.FirstOrDefault(s => Contains(s, address, 1) && Valid(s, fileLength))
@@ -170,14 +192,14 @@ public sealed class ElfUnwindIndex
         var r = new Reader(bytes, regions, section, section.Raw + checked((int)(address - section.Address)), section.Raw + section.Size);
         var lpEncoding = r.Byte(); var lpBase = lpEncoding == 0xff ? start : r.Pointer(lpEncoding, start);
         var typeEncoding = r.Byte();
-        if (typeEncoding != 0xff) r.BoundedEnd(r.Uleb()); // retain actions, do not guess managed catch types
+        var typeBase = typeEncoding == 0xff ? r.End : r.BoundedEnd(r.Uleb());
         var encoding = r.Byte();
         if (encoding == 0xff || (encoding & 0xf0) != 0) throw new FormatException("unsupported call-site encoding");
         r.End = r.BoundedEnd(r.Uleb());
         var result = new List<CallSite>(); ulong previousEnd = start;
         while (r.Position < r.End)
         {
-            var from = checked(start + r.Pointer(encoding)); var length = r.Pointer(encoding);
+            var from = checked(lpBase + r.Pointer(encoding)); var length = r.Pointer(encoding);
             var landing = r.Pointer(encoding); var action = r.Uleb(); var to = checked(from + length);
             landing = landing == 0 ? 0 : checked(lpBase + landing);
             if (from < start || from < previousEnd || to > end || (from & 3) != 0 || (to & 3) != 0
@@ -185,7 +207,64 @@ public sealed class ElfUnwindIndex
                 throw new FormatException("call site or landing pad outside FDE / unaligned / overlapping");
             result.Add(new(from, to, landing, action)); previousEnd = to;
         }
-        return result;
+        try
+        {
+            return new(result.AsReadOnly(), ReadActions(bytes, regions, section, r.End, typeBase,
+                typeEncoding, start, result), null);
+        }
+        catch (Exception e) when (e is FormatException or OverflowException)
+        {
+            return new(result.AsReadOnly(), EmptyActions, e.Message);
+        }
+    }
+
+    private static IReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>> ReadActions(ReadOnlySpan<byte> bytes,
+        IReadOnlyList<Region> regions, Region section, int actionStart, int typeBase, byte typeEncoding,
+        ulong function, IReadOnlyList<CallSite> sites)
+    {
+        var actions = sites.Where(s => s.LandingPad != 0 && s.Action != 0).Select(s => s.Action).Distinct().ToArray();
+        if (actions.Length == 0) return EmptyActions;
+        if (typeBase < actionStart || actions.Length > 256) throw new FormatException("invalid or excessive LSDA actions");
+        var output = new Dictionary<ulong, IReadOnlyList<ExceptionAction>>();
+        var lowestTypeEntry = typeBase;
+        var actionEnds = new List<int>();
+        foreach (var action in actions)
+        {
+            var at = checked(actionStart + checked((int)(action - 1)));
+            var seen = new HashSet<int>(); var chain = new List<ExceptionAction>();
+            while (true)
+            {
+                if (at < actionStart || at >= typeBase || !seen.Add(at) || seen.Count > 64)
+                    throw new FormatException("LSDA action chain outside bounds, cyclic or excessive");
+                var r = new Reader(bytes, regions, section, at, typeBase);
+                var filter = r.Sleb(); var nextField = r.Position; var next = r.Sleb();
+                actionEnds.Add(r.Position);
+                ulong? typeInfo = null;
+                if (filter > 0)
+                {
+                    // Type entries are reverse-indexed fixed-width encoded pointers.
+                    var width = (typeEncoding & 15) switch
+                    {
+                        0 or 4 or 12 => 8, 2 or 10 => 2, 3 or 11 => 4,
+                        _ => throw new FormatException("unsupported LSDA type table encoding")
+                    };
+                    if (typeEncoding == 0xff) throw new FormatException("LSDA catch action has no type table");
+                    var entry = checked(typeBase - checked((int)filter * width));
+                    if (entry < actionStart) throw new FormatException("LSDA type index outside table");
+                    lowestTypeEntry = Math.Min(lowestTypeEntry, entry);
+                    var typeReader = new Reader(bytes, regions, section, entry, checked(entry + width));
+                    typeInfo = typeReader.Pointer(typeEncoding, function);
+                }
+                chain.Add(new(section.Address + checked((ulong)(at - section.Raw)), filter, next, typeInfo));
+                if (next == 0) break;
+                // libcxxabi: next is relative to the displacement field, not its end.
+                at = checked(nextField + checked((int)next));
+            }
+            output.Add(action, chain.AsReadOnly());
+        }
+        if (actionEnds.Any(end => end > lowestTypeEntry))
+            throw new FormatException("LSDA actions overlap type table entries");
+        return new ReadOnlyDictionary<ulong, IReadOnlyList<ExceptionAction>>(output);
     }
 
     private static bool Contains(Region r, ulong address, ulong size) => address >= r.Address && address - r.Address <= (ulong)r.Size && size <= (ulong)r.Size - (address - r.Address);

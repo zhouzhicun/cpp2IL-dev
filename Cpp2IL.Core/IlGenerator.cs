@@ -328,8 +328,20 @@ public static class IlGenerator
 
         // Add analysis warnings
         var instructions = body.Instructions;
+        // The current normal-CFG emitter has no proven translation of native exception regions.
+        // A clean normal path must not hide a discarded catch/finally. Put this diagnostic at
+        // entry so ILSpy cannot drop it as unreachable text appended after the last return.
+        var exceptionIssue = NativeExceptionDiagnostics.Describe(context);
+        if (exceptionIssue != null && !context.AnalysisWarnings.Contains(exceptionIssue))
+            context.AddWarning(exceptionIssue);
         foreach (var warning in context.AnalysisWarnings)
         {
+            if (warning == exceptionIssue)
+            {
+                instructions.Insert(0, new CilInstruction(CilOpCodes.Ldstr, warning));
+                instructions.Insert(1, new CilInstruction(CilOpCodes.Call, writeLine));
+                continue;
+            }
             instructions.Add(CilOpCodes.Ldstr, Diagnostic("Warning: " + warning));
             instructions.Add(CilOpCodes.Call, writeLine);
         }
