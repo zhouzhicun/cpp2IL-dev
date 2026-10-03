@@ -108,6 +108,60 @@ public class RuntimeSizedCopyTests
         Assert.That(graph.Call.OpCode, Is.EqualTo(OpCode.Call));
     }
 
+    [TestCase("exact",true)] [TestCase("escaped",false)] [TestCase("wrong-copy-size",false)]
+    [TestCase("input-alias",false)] [TestCase("live-return",false)] [TestCase("narrow-allocation",false)]
+    public void PrivateRuntimeSizedCopyBufferPreservesWholeGenericValue(string variant,bool expected)
+    {
+        var (method,t)=Make();
+        method.Parameters.Add(new InjectedParameterAnalysisContext("input",t,ParameterAttributes.None,0,method));
+        var input=Local("input",t);input.ParameterIndex=0;
+        var result=Local("result",t);var frame=Local("stack_-40");var sum=Local("sum");var aligned=Local("aligned");var buffer=Local("buffer");
+        var nativeResult=Local("nativeResult");
+        var first=new Instruction(3,OpCode.Call,new Immediate(1),nativeResult,buffer,new AddressOf(input),new RuntimeTypeSize(t))
+            {NativePrototype=NativeCallPrototype.Find("memcpy"),Address=0x1000};
+        var second=new Instruction(4,OpCode.Call,new Immediate(1),Local("copyReturn"),new AddressOf(result),buffer,
+            new RuntimeTypeSize(variant=="wrong-copy-size" ? _app.SystemTypes.SystemInt64Type : t))
+            {NativePrototype=NativeCallPrototype.Find("memcpy"),Address=0x1004};
+        List<Instruction> code=[new(0,OpCode.Add,sum,new RuntimeTypeSize(t),new Immediate(15)){IntegerArithmeticWidth=64},
+            new(1,OpCode.And,aligned,sum,new Immediate(0x1FFFFFFF0)){IntegerArithmeticWidth=64},
+            new(2,OpCode.Subtract,buffer,new AddressOf(frame),aligned){IntegerArithmeticWidth=variant=="narrow-allocation" ? 32 : 64},first,second,new(5,OpCode.Return,result)];
+        if(variant=="escaped")code.Insert(4,new(6,OpCode.CallVoid,new Immediate(123),buffer));
+        if(variant=="input-alias")first.SetOperand(3,buffer);
+        if(variant=="live-return")code.Insert(4,new(6,OpCode.CallVoid,new Immediate(123),nativeResult));
+        method.Locals=[input,result,frame,sum,aligned,buffer,nativeResult];method.ParameterLocals=[input];method.ControlFlowGraph=new(code);
+        Assert.That(RuntimeSizedCopyRecovery.Run(method),Is.EqualTo(expected));
+        if(!expected){Assert.That(first.OpCode,Is.EqualTo(OpCode.Call));return;}
+        Assert.That(second.OpCode,Is.EqualTo(OpCode.WriteLocal));Assert.That(first.Address,Is.EqualTo(0x1000));
+        Assert.That(RuntimeSizedCopyRecovery.Run(method),Is.False);
+        DeadCodeEliminator.Run(method.ControlFlowGraph!);
+        var run=new AggregateExecutionHarness(_app).Emit(method).GetMethod("Run")!;
+        foreach(var value in new object[]{123,"reference",new object(),(1L,2L,3L),Guid.NewGuid()})
+            Assert.That(run.MakeGenericMethod(value.GetType()).Invoke(null,[value]),Is.EqualTo(value));
+    }
+
+    [Test]
+    public void FieldCopyReadsTheFieldAtTheCopyNotWhenItsAddressWasTaken()
+    {
+        var type=_app.SystemTypes.SystemInt32Type;
+        var owner=new InjectedTypeAnalysisContext(_app.Assemblies.First(),"Independent","CopiedField"+Guid.NewGuid().ToString("N"),
+            _app.SystemTypes.SystemObjectType,TypeAttributes.Public);
+        var field=owner.InjectFieldContext("value",type,FieldAttributes.Public);
+        var method=owner.InjectMethodContext("Run",type,MethodAttributes.Public|MethodAttributes.Static,owner);
+        var instance=Local("owner",owner);instance.ParameterIndex=0;
+        var pointer=Local("address",new ByRefTypeAnalysisContext(type));var result=Local("result",type);
+        var member=new FieldReference(field,instance,-1);
+        var copy=new Instruction(2,OpCode.Call,new Immediate(1),Local("nativeResult"),new AddressOf(result),pointer,new RuntimeTypeSize(type))
+            {NativePrototype=NativeCallPrototype.Find("memcpy")};
+        method.Locals=[instance,pointer,result];method.ParameterLocals=[instance];method.AnalysisWarnings=[];
+        method.ControlFlowGraph=new([new(0,OpCode.Move,pointer,new AddressOf(member)),new(1,OpCode.Move,member,new Immediate(9)),copy,new(3,OpCode.Return,result)]);
+        Assert.That(RuntimeSizedCopyRecovery.Run(method),Is.True);
+        DeadCodeEliminator.Run(method.ControlFlowGraph!);
+        var run=new AggregateExecutionHarness(_app).Emit(method).GetMethod("Run")!;
+        var receiver=System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(run.GetParameters()[0].ParameterType);
+        receiver.GetType().GetField("value")!.SetValue(receiver,3);
+        Assert.That(run.Invoke(null,[receiver]),Is.EqualTo(9));
+    }
+
     [TestCase("exact", true)] [TestCase("no-layout", false)] [TestCase("offset", false)]
     [TestCase("wide", false)] [TestCase("signed", false)] [TestCase("ordered", false)] [TestCase("instance", false)]
     public void SizeRequiresExactRuntimeClassAndUnsignedWordAccess(string variant, bool expected)

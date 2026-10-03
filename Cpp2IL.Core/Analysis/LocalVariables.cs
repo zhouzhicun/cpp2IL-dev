@@ -166,6 +166,16 @@ public static class LocalVariables
             // Escaped-slot coalescing must not join later scratch versions of X8 to it.
             bufferLocal.Register = new Register(null, "RETURN_BUFFER_STORAGE");
             foreach (var instruction in cfg.Instructions)
+            {
+                // The result lives in the incoming hidden storage, not in whichever value
+                // occupies its ABI register at RET. Model the same return used by CIL emission
+                // before liveness/escape analysis, especially when memcpy reuses X1/X8.
+                if (instruction.OpCode == OpCode.Return)
+                {
+                    if (instruction.Operands.Count == 1 && instruction.Operands[0] is LocalVariable scratch)
+                        scratch.IsReturn = false;
+                    instruction.SetOperands(bufferLocal);
+                }
                 if (instruction is { OpCode: OpCode.Move, MemoryAccessSize: 0, NativeMemoryAccess: null, NativeMemoryLane: null,
                         IntegerMoveWidth: 64, FloatingMoveWidth: 0, IntegerToFloatBitMoveWidth: 0,
                         Operands: [LocalVariable saved, LocalVariable source] }
@@ -174,6 +184,8 @@ public static class LocalVariables
                     instruction.SetOperand(1, new AddressOf(bufferLocal));
                     saved.Type = new ByRefTypeAnalysisContext(method.ReturnType);
                 }
+            }
+            bufferLocal.IsReturn = true;
         }
     }
 
@@ -302,6 +314,7 @@ public static class LocalVariables
             changed |= Step(PropagateFromCallParameters(method), "PropagateFromCallParameters");
             changed |= Step(RgctxResolver.Run(method), "Rgctx");
             changed |= Step(RuntimeTypeSizeRecovery.Run(method), "RuntimeTypeSize");
+            changed |= Step(RuntimeFieldMetadataRecovery.Run(method), "RuntimeFieldMetadata");
             changed |= Step(RuntimeInvokerRecovery.Run(method), "RuntimeInvoker");
             changed |= Step(RuntimeSizedCopyRecovery.Run(method), "RuntimeSizedCopy");
             changed |= Step(PropagateStaticFieldStorage(method), "PropagateStaticFieldStorage");

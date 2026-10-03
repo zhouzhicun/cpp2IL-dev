@@ -57,7 +57,7 @@ public class HiddenReturnBufferAliasTests
                 return;
             }
             LocalVariables.ResolveTypesAndFields(method);
-            Assert.That(((LocalVariable)ret.Operands[0]).Type, Is.Null, "the unused native result register is not the managed struct returned through the hidden buffer");
+            Assert.That(ret.Operands[0], Is.SameAs(buffer), "analysis and CIL must both return hidden storage, not a reused native register");
             Assert.That(store.Operands[0], Is.TypeOf<FieldReference>(), "the saved native address must retain its pointee layout");
             SsaSimplifier.Run(method); SsaForm.Remove(method); CopyCoalescer.Run(method);
             if (reuseRegister) Assert.That(reuse.Destination, Is.Not.SameAs(buffer), "an array length in a later X8 version must not alias return storage");

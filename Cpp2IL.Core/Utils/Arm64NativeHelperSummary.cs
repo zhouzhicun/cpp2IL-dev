@@ -9,7 +9,7 @@ using Disarm.InternalDisassembly;
 
 namespace Cpp2IL.Core.Utils;
 
-internal enum NativeHelperKind { Unknown, ArrayElementTypeGuard, AtomicCompareExchange, ReflectionMethodObject, AtomicAcquireRelease, ExceptionRuntime }
+internal enum NativeHelperKind { Unknown, ArrayElementTypeGuard, AtomicCompareExchange, ReflectionMethodObject, AtomicAcquireRelease, ExceptionRuntime, InstanceFieldAddress }
 internal enum NativeAtomicOrdering { AcquireRelease, SequentiallyConsistent }
 internal sealed record NativeAtomicEffects(int LocationArgument, int ReplacementArgument, int ComparandArgument,
     int AccessBytes, NativeAtomicOrdering Ordering, bool GcWriteBarrier)
@@ -40,6 +40,9 @@ internal static class Arm64NativeHelperSummary
         return Cache.GetValue(app, _ => new NativeHelperSemanticCache()).Resolve(address, RuntimeLayoutContract.Get(app), a =>
         {
             var body = Read(a, 17);
+            if (RuntimeLayoutContract.Get(app)?.Offsets.ContainsKey("FieldInfo.offset") == true && body.Count > 0
+                && (body[0].Mnemonic == Arm64Mnemonic.B || body[0].Mnemonic == Arm64Mnemonic.LDR && body[0].MemBase == Arm64Register.X1)
+                && Arm64FieldDataProof.Find(app, a) is { } fieldAddress) return fieldAddress;
             // Cheap native prefix filter before asking for a complete FDE and ABI proof.
             // All other call sites retain their existing analysis cost.
             if (body.Count >= 3 && body[0].Mnemonic == Arm64Mnemonic.STR && body[0].Op0Reg == Arm64Register.X30

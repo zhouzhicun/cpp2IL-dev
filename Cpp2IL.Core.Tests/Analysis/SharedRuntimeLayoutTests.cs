@@ -141,6 +141,25 @@ public class SharedRuntimeLayoutTests
     }
 
     [Test]
+    public void VerifiedF2SdkSelectsCompleteLayoutInsteadOfLegacySubset()
+    {
+        var profile = RuntimeLayoutStartup.ReadLibraryTemplate(Library, "2022.3.62f2", 31.1f)!;
+        Assert.That(profile.schema_version, Is.EqualTo(2));
+        Assert.That(profile.offsets["Il2CppClass.stack_slot_size"], Is.EqualTo(0xFC));
+        Assert.That(profile.field_widths!["Il2CppClass.stack_slot_size"], Is.EqualTo(4));
+        Assert.That(profile.offsets["Il2CppClass.element_size"], Is.EqualTo(0x104));
+        Assert.That(profile.offsets["Il2CppClass.fields"], Is.EqualTo(0x80));
+        var contract = new RuntimeLayoutContract(profile.offsets, profile.compiler_record_layouts, nativeAbis: profile.native_abis);
+        Assert.That(contract.InvokerAbi, Is.EqualTo(RuntimeLayoutContract.MethodInvokerAbi.OutputBuffer));
+        // Preserve every previously validated offset while enabling the SDK's additional capabilities.
+        var legacy = JsonSerializer.Deserialize(File.ReadAllText(Path.Combine(Library,
+            "2022.3.62f2-android-arm64-m31.1.json")), RuntimeLayoutJsonContext.Default.Layout)!;
+        foreach (var (field, offset) in legacy.offsets)
+            Assert.That(profile.offsets[field], Is.EqualTo(offset), field);
+        Assert.That(RuntimeLayoutLibrary.Read(Library, "2022.3.62f4", 31.1f), Is.Null);
+    }
+
+    [Test]
     public void ResolvedDocumentsAreIsolatedAndDoNotModifySharedTemplates()
     {
         var first = RuntimeLayoutLibrary.Read(Library, "2022.3.62f3", 31.1f)!;

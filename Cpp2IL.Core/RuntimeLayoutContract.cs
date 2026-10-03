@@ -88,12 +88,12 @@ public sealed class RuntimeLayoutContract
     {
         // Optional evidence from the same target-ABI compiler dump as the validated profile.
         // No offset or bit-position guess when an explicit profile omits this evidence.
-        foreach (var owner in new[] { "MethodInfo", "Il2CppClass" })
+        foreach (var owner in new[] { "MethodInfo", "Il2CppClass", "Il2CppType" })
         {
         var block = Regex.Match(records, @"(?ms)^\s*0 \| struct " + owner + @"\r?\n(?<fields>.*?)(?=^\s*\| \[sizeof=)");
         if (!block.Success || !Offsets.TryGetValue(owner + ".size", out var size)) continue;
         foreach (Match match in Regex.Matches(block.Groups["fields"].Value,
-            @"(?m)^\s*(\d+):(\d+)-(\d+) \|   uint8_t (\w+)\r?$"))
+            @"(?m)^\s*(\d+):(\d+)-(\d+) \|   (?:uint8_t|unsigned int) (\w+)\r?$"))
         {
             var offset = int.Parse(match.Groups[1].Value);
             var low = int.Parse(match.Groups[2].Value); var high = int.Parse(match.Groups[3].Value);

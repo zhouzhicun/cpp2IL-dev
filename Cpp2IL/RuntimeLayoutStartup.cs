@@ -229,6 +229,15 @@ extern "C" const int abi_InvokerMethod__signature = invoker_abi<InvokerMethod>::
             else if (doc.offsets[key] != value) throw new InvalidDataException("Unsupported target ABI representation for " + key);
         if (doc.schema_version == 2)
         {
+            if (doc.offsets.Keys.Any(k => k.StartsWith("FieldInfo.", StringComparison.Ordinal)))
+            {
+                foreach (var (key, width) in new[] { ("FieldInfo.name", 8), ("FieldInfo.type", 8),
+                    ("FieldInfo.parent", 8), ("FieldInfo.offset", 4), ("FieldInfo.token", 4) })
+                    if (!doc.offsets.ContainsKey(key) || doc.field_widths?.TryGetValue(key, out var actual) != true || actual != width)
+                        throw new InvalidDataException("Incomplete or invalid field metadata layout: " + key);
+                if (!doc.offsets.ContainsKey("FieldInfo.size"))
+                    throw new InvalidDataException("Missing field metadata stride.");
+            }
             _ = contract.MethodDeclaringTypeOffset;
             _ = contract.VirtualMethodEntryOffset;
             _ = contract.InitializedAndNoError;

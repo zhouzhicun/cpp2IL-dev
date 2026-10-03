@@ -13,7 +13,8 @@ internal static class DynamicRuntimeBufferProbe
 {
     internal sealed record Result(LocalVariable Pointer, Instruction Allocation, IReadOnlyList<Instruction> Copies);
 
-    internal static Result? Probe(IOperand pointer, TypeAnalysisContext type, Instruction producer, MatchContext context)
+    internal static Result? Probe(IOperand pointer, TypeAnalysisContext type, Instruction producer, MatchContext context,
+        int producerResultOperand = 6, int producerOperandEnd = 7)
     {
         pointer = RuntimeInvokerRecovery.Resolve(pointer, producer, context);
         if (pointer is not LocalVariable local || context.MultiplyDefined.Contains(local)
@@ -36,9 +37,11 @@ internal static class DynamicRuntimeBufferProbe
         {
             if (ReferenceEquals(use, producer))
             {
-                // This is a proved five-argument native signature; trailing captured register banks
-                // are not actual arguments. The result pointer must not also supply a real input.
-                if (use.Operands.Take(6).Any(o => OperandLocals.Read(o).Contains(alias))) return null;
+                // The caller supplies a proved native signature. Trailing captured register banks
+                // are not actual arguments. The output pointer must not also supply a real input.
+                if (producerResultOperand < 0 || producerResultOperand >= producerOperandEnd || producerOperandEnd > use.Operands.Count
+                    || use.Operands.Take(producerOperandEnd).Where((_, index) => index != producerResultOperand)
+                        .Any(o => OperandLocals.Read(o).Contains(alias))) return null;
                 continue;
             }
             if (RuntimeInvokerRecovery.PlainPointerMove(use) && use.Operands is [LocalVariable destination, LocalVariable source]

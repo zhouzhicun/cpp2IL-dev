@@ -57,6 +57,29 @@ public class FullySharedBodyAbiTests
         Assert.That(_abi.HiddenReturnBufferRegister(method), Is.Null, "a standard MethodInfo adapter must not inherit the raw implementation ABI");
     }
 
+    [Test]
+    public void ReusedArgumentRegisterDoesNotEscapeAsTheManagedGenericResult()
+    {
+        var (method,_,_)=Make(true,0);
+        var previous=_app.InstructionSet;
+        try
+        {
+            _app.InstructionSet=new NewArmV8InstructionSet();
+            Register R(string name)=>new(null,name);
+            var overwrite=new Instruction(1,OpCode.Move,R("X1"),new Immediate(123)){IntegerMoveWidth=64};
+            var ret=new Instruction(2,OpCode.Return,R("X1"));
+            method.ControlFlowGraph=new([new(0,OpCode.Move,R("X19"),R("X1")){IntegerMoveWidth=64},overwrite,ret]);
+            method.ParameterOperands=_abi.ResolveForNativeBody(method).ToList();method.DominatorInfo=new(method.ControlFlowGraph);
+            Cpp2IL.Core.Analysis.SsaForm.Build(method);Cpp2IL.Core.Analysis.LocalVariables.CreateAll(method);
+            var storage=method.Locals.Single(l=>l.Register.Name=="RETURN_BUFFER_STORAGE");
+            Assert.That(ret.Operands[0],Is.SameAs(storage));
+            Assert.That(storage.IsReturn,Is.True);
+            Assert.That(((LocalVariable)overwrite.Destination!).IsReturn,Is.False);
+            Assert.That(overwrite.Destination,Is.Not.SameAs(storage));
+        }
+        finally{_app.InstructionSet=previous;}
+    }
+
     [TestCase("OtherType")] [TestCase("T")]
     public void ArbitraryGenericInstantiationsDoNotEnableFullySharedAbi(string name)
     {

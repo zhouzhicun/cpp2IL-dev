@@ -29,7 +29,8 @@ internal static class RuntimeSizedCopyRecovery
             var size = ResolveSize(call.Operands[first + 2], call, context);
             if (size == null || size.Type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext) continue;
             var destination = Target(call.Operands[first], call, context, size.Type);
-            if (destination == null) continue;
+            DynamicRuntimeBufferProbe.Result? dynamic = null;
+            if (destination == null && (dynamic = DynamicRuntimeBufferProbe.Probe(call.Operands[first], size.Type, call, context, first, first + 3)) == null) continue;
             IOperand? source = null;
             if (name == "memset")
             {
@@ -40,6 +41,18 @@ internal static class RuntimeSizedCopyRecovery
             var returned = call.OpCode == OpCode.CallVoid ? null : call.Operands[1] as LocalVariable;
             if (call.OpCode != OpCode.CallVoid && returned == null) continue;
             var liveReturn = returned != null && context.DistinctReaders(returned).Any();
+            if (dynamic != null && liveReturn) continue;
+            if (dynamic != null)
+            {
+                var storage = new LocalVariable("runtimeBuffer", new Register(null, "RUNTIME_BUFFER_" + method.Locals.Count), size.Type);
+                method.Locals.Add(storage); destination = storage;
+                foreach (var copy in dynamic.Copies)
+                {
+                    var output = copy.OpCode == OpCode.CallVoid ? 1 : 2;
+                    var copiedStorage = RuntimeInvokerRecovery.ManagedStorage(copy.Operands[output], copy, size.Type, context)!;
+                    copy.OpCode = OpCode.WriteLocal; copy.SetOperands(copiedStorage, storage);
+                }
+            }
             if (destination is ArrayAccess targetArray)
                 destination = AggregateArrayStoreRecovery.ManagedIndex(targetArray, call, context);
             if (source is ArrayAccess sourceArray)
@@ -57,12 +70,12 @@ internal static class RuntimeSizedCopyRecovery
                 value = snapshot;
             }
             call.OpCode = destination is LocalVariable ? OpCode.WriteLocal : OpCode.Move;
-            call.SetOperands(destination, value);
+            call.SetOperands(destination!, value);
             if (liveReturn)
             {
                 returned!.Type = new ByRefTypeAnalysisContext(size.Type);
                 block.Instructions.Insert(block.Instructions.IndexOf(call) + 1,
-                    new Instruction(call.Index, OpCode.Move, returned, new AddressOf(destination)) { Address = call.Address });
+                    new Instruction(call.Index, OpCode.Move, returned, new AddressOf(destination!)) { Address = call.Address });
             }
             changed = true;
             context = null;
@@ -88,6 +101,8 @@ internal static class RuntimeSizedCopyRecovery
 
     private static IOperand? Target(IOperand address, Instruction use, MatchContext context, TypeAnalysisContext type)
     {
+        if (StructRegionCopyRecovery.Resolve(address, use, context) is AddressOf { Target: FieldReference field }
+            && ReferenceTypeConstraints.Same(field.Field.FieldType, type)) return field;
         if (StructRegionCopyRecovery.Resolve(address, use, context) is not AddressOf { Target: LocalVariable slot }
             || slot.Type == null || !ReferenceTypeConstraints.Same(slot.Type, type))
             return RuntimeArrayElementProbe.Probe(address, use, type, context);
