@@ -29,6 +29,42 @@ public class ArrayElementAddressRecoveryTests
         => new(-1, op, target, a, b) { IntegerArithmeticWidth = width };
     private static void Edge(Block a, Block b) { a.Successors.Add(b); b.Predecessors.Add(a); }
 
+    [Test]
+    public void RepeatedBoundsProofsKeepTheirArrayAndTopologyIdentity()
+    {
+        var graph = Build(_app.SystemTypes.SystemInt32Type, 4);
+        var cfg = graph.Method.ControlFlowGraph!;
+        cfg.EntryBlock.Successors.Remove(graph.Guard);
+        graph.Guard.Predecessors.Remove(cfg.EntryBlock);
+        var previous = cfg.EntryBlock;
+        // A larger method makes accidental whole-CFG reconstruction visible in the benchmark.
+        for (var n = 0; n < 64; n++)
+        {
+            var block = new Block { ID = 100 + n };
+            cfg.Blocks.Add(block); Edge(previous, block);
+            previous.Instructions.Add(new(-1, OpCode.Jump, block)); previous = block;
+        }
+        Edge(previous, graph.Guard); previous.Instructions.Add(new(-1, OpCode.Jump, graph.Guard));
+        var context = new MatchContext(graph.Method);
+        var unrelated = L("otherArray", graph.Array.Type);
+        Assert.That(ArrayElementAddressRecovery.CheckedElementStore(graph.Add, graph.Array, graph.Argument, context), Is.True);
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var accepted = 0; var rejected = 0;
+        for (var n = 0; n < 200; n++)
+        {
+            if (ArrayElementAddressRecovery.CheckedElementStore(graph.Add, graph.Array, graph.Argument, context)) accepted++;
+            if (!ArrayElementAddressRecovery.CheckedElementStore(graph.Add, unrelated, graph.Argument, context)) rejected++;
+        }
+        timer.Stop(); allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Assert.That(accepted, Is.EqualTo(200)); Assert.That(rejected, Is.EqualTo(200));
+        TestContext.Out.WriteLine($"BOUNDS_PROOF blocks={cfg.Blocks.Count} checks=400 elapsed_ms={timer.Elapsed.TotalMilliseconds:F3} allocated_bytes={allocated}");
+        // A later CFG rewrite must use a new analysis context; a path bypassing the guard is unsafe.
+        Edge(cfg.EntryBlock, graph.Success);
+        Assert.That(ArrayElementAddressRecovery.CheckedElementStore(graph.Add, graph.Array, graph.Argument,
+            new MatchContext(graph.Method)), Is.False);
+    }
+
     [TestCase("int", true)] [TestCase("uint", true)] [TestCase("enum", true)] [TestCase("enum_uint", true)]
     [TestCase("enum_long", false)] [TestCase("double", false)] [TestCase("unknown_enum", false)]
     [TestCase("floating_contract", false)] [TestCase("wrong_array", false)]

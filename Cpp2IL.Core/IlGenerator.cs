@@ -109,6 +109,18 @@ public static class IlGenerator
 
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
+        try { GenerateIlBody(context, definition); }
+        finally
+        {
+            // Thread-pool workers outlive individual methods. A last-instruction reference
+            // also roots its evidence archive, including every retired instruction.
+            _loweringInstruction = null;
+            _loweringContext = null;
+        }
+    }
+
+    private static void GenerateIlBody(MethodAnalysisContext context, MethodDefinition definition)
+    {
         var assembly = context.DeclaringType!.DeclaringAssembly;
         var module = definition.DeclaringModule!;
         var factory = module.CorLibTypeFactory;

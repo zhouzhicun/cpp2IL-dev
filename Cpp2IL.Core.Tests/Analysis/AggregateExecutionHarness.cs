@@ -127,9 +127,11 @@ internal sealed class AggregateExecutionHarness(ApplicationAnalysisContext app, 
     internal Type Emit(MethodAnalysisContext method)
     {
         var def = Method(method);
-        // The emitter also discovers operand owners that cleanup omitted, such as static field display owners.
+        // Match the emitter's operand walk, including destinations absent from the use-only cleanup.
+        // An unused ldelema result can survive for its exception behavior and still needs a local signature.
         foreach (var local in method.Locals.Concat(method.ParameterLocals)
-                     .Concat(method.ControlFlowGraph!.Instructions.SelectMany(Cpp2IL.Core.Analysis.Patterns.MatchContext.ReadLocals)).Distinct())
+                     .Concat(method.ControlFlowGraph!.Instructions.SelectMany(Cpp2IL.Core.Analysis.Patterns.MatchContext.ReadLocals))
+                     .Concat(method.ControlFlowGraph!.Instructions.SelectMany(i => i.Operands).SelectMany(OperandLocals.Read)).Distinct())
             if (local.Type != null) local.Type = Map(local.Type);
         MethodAnalysisContext CoreLibraryMethod(MethodAnalysisContext call)
         {

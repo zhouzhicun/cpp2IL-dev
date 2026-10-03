@@ -187,7 +187,9 @@ internal static class ArrayElementAddressRecovery
             }
         }
         var home = context.HomeBlock[producer];
-        var dominators = new DominatorInfo(context.Cfg);
+        // Address/operand rewrites keep CFG edges intact. Share the same topology snapshot
+        // used by instruction dominance instead of rebuilding it for every array access.
+        var dominators = context.BlockDominators;
         foreach (var guard in context.Cfg.Blocks)
         {
             if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not
@@ -241,7 +243,7 @@ internal static class ArrayElementAddressRecovery
     internal static bool CheckedElementStore(Instruction store, LocalVariable array, LocalVariable index, MatchContext context)
     {
         if (!Stable(index, context) || !Stable(array, context)) return false;
-        var home = context.HomeBlock[store]; var dominators = new DominatorInfo(context.Cfg);
+        var home = context.HomeBlock[store]; var dominators = context.BlockDominators;
         foreach (var guard in context.Cfg.Blocks)
         {
             if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not

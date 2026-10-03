@@ -30,7 +30,7 @@ internal static class RuntimeSizedCopyRecovery
             if (size == null || size.Type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext) continue;
             var destination = Target(call.Operands[first], call, context, size.Type);
             if (destination == null) continue;
-            LocalVariable? source = null;
+            IOperand? source = null;
             if (name == "memset")
             {
                 if (StructRegionCopyRecovery.Resolve(call.Operands[first + 1], call, context) is not Immediate { Value: 0 }) continue;
@@ -40,6 +40,10 @@ internal static class RuntimeSizedCopyRecovery
             var returned = call.OpCode == OpCode.CallVoid ? null : call.Operands[1] as LocalVariable;
             if (call.OpCode != OpCode.CallVoid && returned == null) continue;
             var liveReturn = returned != null && context.DistinctReaders(returned).Any();
+            if (destination is ArrayAccess targetArray)
+                destination = AggregateArrayStoreRecovery.ManagedIndex(targetArray, call, context);
+            if (source is ArrayAccess sourceArray)
+                source = AggregateArrayStoreRecovery.ManagedIndex(sourceArray, call, context);
             var block = context.HomeBlock[call];
             var index = block.Instructions.IndexOf(call);
             IOperand value = new Immediate(0);
@@ -48,10 +52,11 @@ internal static class RuntimeSizedCopyRecovery
                 // Read the storage at the call, not the SSA value that existed when its address was taken.
                 var snapshot = new LocalVariable("copiedValue", new Register(null, "RUNTIME_COPY_" + method.Locals.Count), size.Type);
                 method.Locals.Add(snapshot);
-                block.Instructions.Insert(index, new Instruction(call.Index, OpCode.ReadLocal, snapshot, source) { Address = call.Address });
+                block.Instructions.Insert(index, new Instruction(call.Index,
+                    source is LocalVariable ? OpCode.ReadLocal : OpCode.Move, snapshot, source) { Address = call.Address });
                 value = snapshot;
             }
-            call.OpCode = OpCode.WriteLocal;
+            call.OpCode = destination is LocalVariable ? OpCode.WriteLocal : OpCode.Move;
             call.SetOperands(destination, value);
             if (liveReturn)
             {
@@ -81,10 +86,11 @@ internal static class RuntimeSizedCopyRecovery
         return value as RuntimeTypeSize;
     }
 
-    private static LocalVariable? Target(IOperand address, Instruction use, MatchContext context, TypeAnalysisContext type)
+    private static IOperand? Target(IOperand address, Instruction use, MatchContext context, TypeAnalysisContext type)
     {
         if (StructRegionCopyRecovery.Resolve(address, use, context) is not AddressOf { Target: LocalVariable slot }
-            || slot.Type == null || !ReferenceTypeConstraints.Same(slot.Type, type)) return null;
+            || slot.Type == null || !ReferenceTypeConstraints.Same(slot.Type, type))
+            return RuntimeArrayElementProbe.Probe(address, use, type, context);
         // A fixed native frame slot may overlap other SSA frame cells. Its type alone does not establish
         // a variable-sized allocation's extent; that case needs the dynamic-stack region proof.
         return FrameSlots.OffsetOf(slot) == null ? slot : null;

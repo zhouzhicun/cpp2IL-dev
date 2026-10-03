@@ -787,6 +787,14 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ConvertedIsil = null;
         ControlFlowGraph = null;
         DominatorInfo = null;
+        // Exporters consume the graph and requested evidence before releasing this method.
+        // The archive's instruction/recognition dictionaries otherwise retain the entire
+        // working graph even after ControlFlowGraph is cleared. Keep native input, signature
+        // metadata, emitted-method bindings and diagnostics available for later inspection.
+        InstructionEvidence = null;
+        Locals = [];
+        ParameterLocals = [];
+        ParameterOperands = [];
     }
 
     public ConcreteGenericMethodAnalysisContext MakeGenericInstanceMethod(params IEnumerable<TypeAnalysisContext> methodGenericParameters)

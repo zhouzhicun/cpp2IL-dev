@@ -28,6 +28,86 @@ public class RuntimeSizedCopyTests
     }
     private static LocalVariable Local(string name, TypeAnalysisContext? type = null) => new(name, new Register(null, name), type);
 
+    private (InjectedMethodAnalysisContext Method, Instruction Call, LocalVariable Array, Instruction Multiply, Instruction Header, Instruction Guard) ArrayCopy(string operation)
+    {
+        var (method, t) = Make();
+        var arrayType = new SzArrayTypeAnalysisContext(t);
+        method.Parameters.Add(new InjectedParameterAnalysisContext("array", arrayType, ParameterAttributes.None, 0, method));
+        method.Parameters.Add(new InjectedParameterAnalysisContext("from", _app.SystemTypes.SystemUInt64Type, ParameterAttributes.None, 1, method));
+        method.Parameters.Add(new InjectedParameterAnalysisContext("to", _app.SystemTypes.SystemUInt64Type, ParameterAttributes.None, 2, method));
+        var array = Local("array", arrayType); array.ParameterIndex = 0;
+        var from = Local("from", _app.SystemTypes.SystemUInt64Type); from.ParameterIndex = 1;
+        var to = Local("to", _app.SystemTypes.SystemUInt64Type); to.ParameterIndex = 2;
+        var length = Local("length", _app.SystemTypes.SystemInt32Type);
+        var failedFrom = Local("failedFrom", _app.SystemTypes.SystemBooleanType);
+        var failedTo = Local("failedTo", _app.SystemTypes.SystemBooleanType);
+        var sourceBytes = Local("sourceBytes"); var destBytes = Local("destBytes");
+        var data = Local("data"); var source = Local("source"); var destination = Local("destination");
+        var result = Local("result", t); var empty = Local("empty", t);
+        var failure = new Instruction(20, OpCode.Return, empty);
+        var multiply = new Instruction(5, OpCode.Multiply, sourceBytes, from, new RuntimeTypeSize(t)) { IntegerArithmeticWidth = 64 };
+        var header = new Instruction(7, OpCode.Add, data, array, new Immediate(32)) { IntegerArithmeticWidth = 64 };
+        var guard = new Instruction(1, OpCode.CheckGreaterOrEqualUnsigned, failedFrom, from, length) { IntegerComparisonWidth = 64 };
+        var call = new Instruction(10, OpCode.Call, new Immediate(1), Local("nativeResult"), destination,
+            operation == "memset" ? new Immediate(0) : source, new RuntimeTypeSize(t))
+            { NativePrototype = NativeCallPrototype.Find(operation), Address = 0x1234 };
+        method.ControlFlowGraph = new([
+            new(0, OpCode.Move, length, new ArrayLength(array)), guard, new(2, OpCode.ConditionalJump, failure, failedFrom),
+            new(3, OpCode.CheckGreaterOrEqualUnsigned, failedTo, to, length) { IntegerComparisonWidth = 64 },
+            new(4, OpCode.ConditionalJump, failure, failedTo), multiply,
+            new(6, OpCode.Multiply, destBytes, new RuntimeTypeSize(t), to) { IntegerArithmeticWidth = 64 }, header,
+            new(8, OpCode.Add, source, sourceBytes, data) { IntegerArithmeticWidth = 64 },
+            new(9, OpCode.Add, destination, data, destBytes) { IntegerArithmeticWidth = 64 }, call,
+            new(11, OpCode.Move, result, new ArrayAccess(array, new Immediate(0))), new(12, OpCode.Return, result), failure]);
+        method.Locals = [array, from, to, length, failedFrom, failedTo, sourceBytes, destBytes, data, source, destination, result, empty];
+        method.ParameterLocals = [array, from, to];
+        return (method, call, array, multiply, header, guard);
+    }
+
+    [TestCase("memcpy")] [TestCase("memmove")] [TestCase("memset")]
+    public void SymbolicArrayCopyExecutesWholeElementsAndPreservesWideBounds(string operation)
+    {
+        var graph = ArrayCopy(operation);
+        Assert.That(RuntimeSizedCopyRecovery.Run(graph.Method), Is.True);
+        Assert.That(graph.Call.Operands[0], Is.TypeOf<ArrayAccess>());
+        Assert.That(graph.Call.Address, Is.EqualTo(0x1234));
+        Assert.That(RuntimeSizedCopyRecovery.Run(graph.Method), Is.False);
+        DeadCodeEliminator.Run(graph.Method.ControlFlowGraph!);
+        var run = new AggregateExecutionHarness(_app).Emit(graph.Method).GetMethod("Run")!;
+        object[] values = [(byte)7, 456, Guid.NewGuid(), "reference", new object(), (1L, 2L, 3L)];
+        foreach (var value in values)
+        {
+            var type = value.GetType(); var array = Array.CreateInstance(type, 2); array.SetValue(value, 1);
+            var closed = run.MakeGenericMethod(type);
+            var expected = operation == "memset" ? type.IsValueType ? Activator.CreateInstance(type) : null : value;
+            Assert.That(closed.Invoke(null, [array, 1UL, 0UL]), Is.EqualTo(expected), type.FullName);
+            Assert.That(array.GetValue(0), Is.EqualTo(expected));
+            // A wide native index may have a valid low word but must still fail its original guard.
+            closed.Invoke(null, [array, 0x100000001UL, 0UL]);
+            Assert.That(array.GetValue(0), Is.EqualTo(expected));
+            closed.Invoke(null, [array, 1UL, 0x100000000UL]);
+            Assert.That(array.GetValue(0), Is.EqualTo(expected));
+        }
+    }
+
+    [TestCase("wrong-stride")] [TestCase("wrong-copy-size")] [TestCase("partial-header")]
+    [TestCase("narrow-multiply")] [TestCase("narrow-address")] [TestCase("narrow-guard")]
+    [TestCase("wrong-index")]
+    public void SymbolicArrayCopyRejectsIncompleteProof(string variant)
+    {
+        var graph = ArrayCopy("memmove");
+        var (_, other) = Make();
+        if (variant == "wrong-stride") graph.Multiply.SetOperand(2, new RuntimeTypeSize(other));
+        if (variant == "wrong-copy-size") graph.Call.SetOperand(4, new RuntimeTypeSize(other));
+        if (variant == "partial-header") graph.Header.SetOperand(2, new Immediate(36));
+        if (variant == "narrow-multiply") graph.Multiply.IntegerArithmeticWidth = 32;
+        if (variant == "narrow-address") graph.Header.IntegerArithmeticWidth = 32;
+        if (variant == "narrow-guard") graph.Guard.IntegerComparisonWidth = 32;
+        if (variant == "wrong-index") graph.Guard.SetOperand(1, Local("different", _app.SystemTypes.SystemUInt64Type));
+        Assert.That(RuntimeSizedCopyRecovery.Run(graph.Method), Is.False);
+        Assert.That(graph.Call.OpCode, Is.EqualTo(OpCode.Call));
+    }
+
     [TestCase("exact", true)] [TestCase("no-layout", false)] [TestCase("offset", false)]
     [TestCase("wide", false)] [TestCase("signed", false)] [TestCase("ordered", false)] [TestCase("instance", false)]
     public void SizeRequiresExactRuntimeClassAndUnsignedWordAccess(string variant, bool expected)

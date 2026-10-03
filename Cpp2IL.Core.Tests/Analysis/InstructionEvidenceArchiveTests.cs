@@ -1,15 +1,80 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Cpp2IL.Core.Analysis.Pipeline;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.Tests.Analysis;
 
 public class InstructionEvidenceArchiveTests
 {
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (MethodAnalysisContext Method, WeakReference Archive, WeakReference Instruction, WeakReference Local) ReleasedGraph()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var method = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Released", app.SystemTypes.SystemInt32Type,
+            MethodAttributes.Public | MethodAttributes.Static, [app.SystemTypes.SystemInt32Type]);
+        var local = new LocalVariable("input", new Register(null, "X0"), app.SystemTypes.SystemInt32Type) { ParameterIndex = 0 };
+        var instruction = new Instruction(0, OpCode.Return, local) { Address = 0x1234 };
+        var archive = new InstructionEvidenceArchive([instruction], [1, 2, 3, 4]);
+        method.ConvertedIsil = [instruction]; method.ControlFlowGraph = new([instruction]);
+        method.DominatorInfo = new DominatorInfo(method.ControlFlowGraph);
+        method.Locals = [local]; method.ParameterLocals = [local]; method.ParameterOperands = [local];
+        method.InstructionEvidence = archive;
+        method.AnalysisWarnings.Add("retained diagnostic");
+        method.PutExtraData("emitted-binding", "retained");
+        // Exercise the real emitter: its per-thread diagnostic context must not keep the
+        // final instruction and archive alive after the method has been completed.
+        method.AnalysisWarnings.Clear();
+        var emitted = new AggregateExecutionHarness(app).Emit(method);
+        Assert.That(emitted.GetMethod("Released")!.Invoke(null, [7]), Is.EqualTo(7));
+        method.AnalysisWarnings.Add("retained diagnostic");
+        var references = (method, new WeakReference(archive), new WeakReference(instruction), new WeakReference(local));
+        method.ReleaseAnalysisData();
+        return references;
+    }
+
+    [Test]
+    public void CompletedMethodDoesNotRetainItsEvidenceGraphOrLocals()
+    {
+        var (method, archive, instruction, local) = ReleasedGraph();
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        Assert.That(archive.IsAlive, Is.False, "The method must not root every retired instruction through its archive");
+        Assert.That(instruction.IsAlive, Is.False);
+        Assert.That(local.IsAlive, Is.False);
+        Assert.That(method.ConvertedIsil, Is.Null); Assert.That(method.ControlFlowGraph, Is.Null);
+        Assert.That(method.DominatorInfo, Is.Null); Assert.That(method.InstructionEvidence, Is.Null);
+        Assert.That(method.Locals, Is.Empty); Assert.That(method.ParameterLocals, Is.Empty); Assert.That(method.ParameterOperands, Is.Empty);
+        Assert.That(method.Parameters, Has.Count.EqualTo(1));
+        Assert.That(method.ReturnType.FullName, Is.EqualTo("System.Int32"));
+        Assert.That(method.AnalysisWarnings, Is.EqualTo(new[] { "retained diagnostic" }));
+        Assert.That(method.GetExtraData<string>("emitted-binding"), Is.EqualTo("retained"));
+        method.ReleaseAnalysisData(); // repeated cleanup is harmless
+        GC.KeepAlive(method);
+    }
+
+    [Test]
+    public void ReleasingMethodOwnershipDoesNotMutateAnExplicitlyRetainedArchive()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var method = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Archived", app.SystemTypes.SystemVoidType, MethodAttributes.Static, []);
+        var instruction = new Instruction(0, OpCode.Return) { Address = 0x4321 };
+        var archive = new InstructionEvidenceArchive([instruction], [1, 2, 3, 4]);
+        method.InstructionEvidence = archive; method.ConvertedIsil = [instruction]; method.ControlFlowGraph = new([instruction]);
+        var report = new InstructionEvidenceArchive.ArchiveReport("Archived", "0x4321", archive.NativeBytesHex, archive.Original,
+            archive.Introduced, archive.Retired, archive.Recognitions, [archive.Snapshot(instruction)]);
+        var saved = JsonSerializer.Serialize(report, InstructionEvidenceJsonContext.Default.ArchiveReport);
+        method.ReleaseAnalysisData();
+        Assert.That(JsonSerializer.Serialize(report, InstructionEvidenceJsonContext.Default.ArchiveReport), Is.EqualTo(saved));
+        Assert.That(archive.Original.Single().Address, Is.EqualTo(0x4321));
+        Assert.That(archive.NativeBytesHex, Is.EqualTo("01020304"));
+    }
+
     [Test]
     public void RetirementPreservesOriginalAndLastNativeEvidenceWithoutMutableOperandAliases()
     {
