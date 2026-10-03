@@ -9,7 +9,11 @@ namespace Cpp2IL.Core.Analysis;
 /// <summary>Expose core-library value-reader contracts after native field ranges have been resolved.</summary>
 internal static class NullableSemanticRecovery
 {
-    internal static bool Run(MethodAnalysisContext method) => RecoverReads(method, false);
+    internal static bool Run(MethodAnalysisContext method)
+    {
+        var changed = NullablePackedFieldRecovery.Run(method);
+        return RecoverReads(method, false) || changed;
+    }
     internal static bool RunKeyValuePairs(MethodAnalysisContext method) => RecoverReads(method, true);
 
     private static bool RecoverReads(MethodAnalysisContext method, bool keyValuePair)

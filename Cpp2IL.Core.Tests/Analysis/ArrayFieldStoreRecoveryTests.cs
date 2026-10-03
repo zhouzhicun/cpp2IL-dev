@@ -84,10 +84,10 @@ public class ArrayFieldStoreRecoveryTests
 
     private static bool Leaf(Type type) => type.IsPrimitive || type == typeof(string);
 
-    [TestCase(false)] [TestCase(true)]
-    public void WideSnapshotsCanStartAtAValueOrCrossItsNestedFieldBoundary(bool nested)
+    [TestCase(false)] [TestCase(true)] [TestCase(false, true)]
+    public void WideSnapshotsCanStartAtAValueOrCrossItsNestedFieldBoundary(bool nested, bool simdLane = false)
     {
-        var f = Build(nestedSource: nested, sourceValue: true, partial: true);
+        var f = Build(nestedSource: nested, sourceValue: true, partial: true, mutate: simdLane);
         var read = f.Loads[0];
         if (nested)
         {
@@ -104,6 +104,14 @@ public class ArrayFieldStoreRecoveryTests
             read.SetOperand(1, f.Source);
         }
         read.NativeMemoryAccess = new(8, 64, false, false, false);
+        if (simdLane)
+        {
+            read.NativeMemoryAccess = null;
+            read.NativeMemoryLane = new(16, 8, 8, false);
+            f.Stores[0].NativeMemoryLane = new(16, 8, 8, false);
+            Assert.That(PackedIntegralLoadRecovery.Run(f.Method), Is.True);
+            Assert.That(PackedIntegralLoadRecovery.Run(f.Method), Is.False);
+        }
         Assert.That(ArrayFieldStoreRecovery.Run(f.Method), Is.True);
         for (var i = 0; i < 3; i++) DeadCodeEliminator.Run(f.Method);
         LocalVariables.RemoveUnused(f.Method);
@@ -126,6 +134,33 @@ public class ArrayFieldStoreRecoveryTests
                 Assert.That(Leaves(values.GetValue(i)), Is.EqualTo(expected));
             }
         }
+    }
+
+    [TestCase("ordered")] [TestCase("invalid_lane")] [TestCase("narrow_store")]
+    [TestCase("aggregate_consumer")] [TestCase("unchecked")]
+    public void ArrayConsumerCannotAuthorizeUnprovedVectorLaneConversion(string mutation)
+    {
+        var f = Build(sourceValue: true, partial: true);
+        var type = ((ByRefTypeAnalysisContext)f.Source.Type!).ElementType;
+        f.Source.Type = type; f.Method.Parameters[2].ParameterType = type;
+        var read = f.Loads[0]; read.SetOperand(1, f.Source);
+        read.NativeMemoryLane = new(16, 8, 8, false);
+        var store = f.Stores[0];
+        store.NativeMemoryLane = new(16, mutation == "invalid_lane" ? 12 : 8,
+            mutation == "narrow_store" ? 4 : 8, mutation == "ordered");
+        if (mutation == "narrow_store") store.MemoryAccessSize = 4;
+        if (mutation == "unchecked") f.Compare.OpCode = OpCode.Nop;
+        if (mutation == "aggregate_consumer")
+        {
+            var target = ((InjectedTypeAnalysisContext)((GenericInstanceTypeAnalysisContext)f.Element).GenericType).InjectMethodContext("Observe",
+                _app.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, type);
+            f.Body.Instructions.Insert(f.Body.Instructions.Count - 1, new(90, OpCode.CallVoid, target, read.Operands[0]));
+        }
+        var originalType = ((LocalVariable)read.Operands[0]).Type;
+        var before = f.Body.Instructions.Select(i => i.ToString()).ToArray();
+        Assert.That(PackedIntegralLoadRecovery.Run(f.Method), Is.False);
+        Assert.That(((LocalVariable)read.Operands[0]).Type, Is.SameAs(originalType));
+        Assert.That(f.Body.Instructions.Select(i => i.ToString()), Is.EqualTo(before));
     }
 
     [TestCase(false)] [TestCase(true)]

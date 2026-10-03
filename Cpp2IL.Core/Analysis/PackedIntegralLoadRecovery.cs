@@ -47,7 +47,9 @@ internal static class PackedIntegralLoadRecovery
         // SIMD slices also participate in complete aggregate-copy detectors. Do
         // not change their representation until every consumer is known to use
         // the raw lane; an aggregate copy/call still needs its original evidence.
-        if ((load.NativeMemoryLane != null || native.Floating) && !RawLaneUses(method, result, [])) return false;
+        Patterns.MatchContext? useContext = null;
+        if ((load.NativeMemoryLane != null || native.Floating)
+            && !RawLaneUses(method, result, native.ByteCount, [], ref useContext)) return false;
         if (!TryCapture(method, owner, offset, native.ByteCount, load.Address, out var combined, out inserted)) return false;
         result.Type = native.RegisterWidth == 32 ? method.AppContext.SystemTypes.SystemUInt32Type : method.AppContext.SystemTypes.SystemUInt64Type;
         // Retain the original instruction and native access descriptor for offset/evidence audits.
@@ -55,7 +57,8 @@ internal static class PackedIntegralLoadRecovery
         return true;
     }
 
-    private static bool RawLaneUses(MethodAnalysisContext method, LocalVariable local, HashSet<LocalVariable> seen)
+    private static bool RawLaneUses(MethodAnalysisContext method, LocalVariable local, int width,
+        HashSet<LocalVariable> seen, ref Patterns.MatchContext? context)
     {
         if (!seen.Add(local)) return true;
         if (seen.Count > 64) return false;
@@ -67,6 +70,12 @@ internal static class PackedIntegralLoadRecovery
             if (instruction is { OpCode: OpCode.ExtractIntegerWord, Operands: [_, _, LocalVariable selected, Immediate { Value: 0 or 4 }] }
                 && ReferenceEquals(selected, local)) continue;
             if (instruction is { OpCode: OpCode.PackIntegerPair }) continue;
+            // A bounds-proved array word store consumes the captured bits, not a
+            // whole aggregate. Its metadata proof also excludes padding, references
+            // and partial fields before we replace the SIMD lane representation.
+            if (instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand, LocalVariable stored] }
+                && ReferenceEquals(stored, local) && instruction.MemoryAccessSize == width
+                && ArrayFieldStoreRecovery.CanStorePackedWord(instruction, context ??= new Patterns.MatchContext(method))) continue;
             // A proved complete word spill preserves all bits. Its later users can query
             // the frame-memory model; it is not an implicit aggregate argument in a register.
             if (instruction is { OpCode: OpCode.Move, AggregateStoreSize: 0, MemoryAccessSize: 8,
@@ -85,7 +94,7 @@ internal static class PackedIntegralLoadRecovery
             if (instruction is { OpCode: OpCode.Return }
                 && method.ReturnType.FullName is "System.Int64" or "System.UInt64") continue;
             if (instruction is { OpCode: OpCode.Move, AggregateStoreSize: 0, Operands: [LocalVariable target, LocalVariable input] }
-                && ReferenceEquals(input, local) && RawLaneUses(method, target, seen)) continue;
+                && ReferenceEquals(input, local) && RawLaneUses(method, target, width, seen, ref context)) continue;
             return false;
         }
         return used;

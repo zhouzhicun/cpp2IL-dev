@@ -68,6 +68,11 @@ public partial class InlinedConstructorRecoveryTests
         }
         body.Add(baseCall);
         for (var i = 0; i < 3; i++) body.Add(Memory(new FieldReference(fields[i], receiver, fields[i].Offset), constant && i == 0 ? new Immediate(-37) : parameters[i], i == 0 ? 4 : 8));
+        if (shape == "reordered")
+        {
+            var firstStore = body.IndexOf(baseCall) + 1;
+            (body[firstStore], body[firstStore + 2]) = (body[firstStore + 2], body[firstStore]);
+        }
         if (shape == "extra-write") body.Add(Memory(new FieldReference(fields[1], receiver, fields[1].Offset), new Immediate(123456789), 8));
         if (shape == "pre-base")
         {
@@ -99,7 +104,7 @@ public partial class InlinedConstructorRecoveryTests
     private static ConstructorInitializationSummary? Summary(Fixture f) => ConstructorInitializationSummary.Read(f.Ctor, f.Native, f.NativeParameters);
 
     [Test]
-    public void ProvenInitializationConstructsTheAllocatedTypeExactlyOnce([Values("plain", "guard", "alias", "reversed", "extra-write", "pre-base")] string shape,
+    public void ProvenInitializationConstructsTheAllocatedTypeExactlyOnce([Values("plain", "guard", "alias", "reversed", "extra-write", "pre-base", "reordered")] string shape,
         [Values(false, true)] bool constant)
     {
         var f = Build(shape, constant); var summary = Summary(f); Assert.That(summary, Is.Not.Null);
@@ -224,7 +229,7 @@ public partial class InlinedConstructorRecoveryTests
         Assert.That(Summary(f), Is.Null);
     }
 
-    [TestCase("field")] [TestCase("order")] [TestCase("missing")] [TestCase("width")] [TestCase("ordered")]
+    [TestCase("field")] [TestCase("missing")] [TestCase("width")] [TestCase("ordered")]
     [TestCase("memory-source")] [TestCase("unknown-call")] [TestCase("escape")] [TestCase("partial")] [TestCase("ambiguous")]
     public void CallerMatchingNeverConsumesAnIncompleteInitialization(string shape)
     {
@@ -232,7 +237,6 @@ public partial class InlinedConstructorRecoveryTests
         switch (shape)
         {
             case "field": ((FieldReference)f.Body[at].Operands[0]).Field = f.Fields[1]; break;
-            case "order": (f.Body[at], f.Body[at + 1]) = (f.Body[at + 1], f.Body[at]); break;
             case "missing": f.Body.RemoveAt(at + 2); break;
             case "width": f.Body[at].MemoryAccessSize = 8; break;
             case "ordered": f.Body[at].NativeMemoryAccess = f.Body[at].NativeMemoryAccess! with { Ordered = true }; break;

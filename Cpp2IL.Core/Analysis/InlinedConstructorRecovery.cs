@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Analysis.Inference;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 
@@ -39,7 +40,8 @@ internal static class InlinedConstructorRecovery
                 if (actual is LocalVariable local)
                 {
                     if ((!ConstructorInitializationSummary.SameType(local.Type, expected)
-                        && !SameIntegerRepresentation(local.Type, expected)) || local.IsMethodInfo) return false;
+                        && !SameIntegerRepresentation(local.Type, expected)
+                        && !AssignableReference(local, expected)) || local.IsMethodInfo) return false;
                 }
                 else if (actual is Immediate immediate)
                 {
@@ -54,10 +56,38 @@ internal static class InlinedConstructorRecovery
                 arguments[source.Parameter] = actual; return true;
             }
             if (summary.BaseArguments.Where((value, p) => !Bind(value, call.Operands[p + 2])).Any()) continue;
+            // Native inlining may reorder independent field stores (or combine them into
+            // a wider store which field recovery has already split). The base call is an
+            // observable boundary: match each side separately, and allow reordering only
+            // when every metadata byte range is distinct and every store is unordered.
+            // Repeated/overlapping fields retain strict sequence matching.
+            var expectedWrites = summary.Stores.ToArray();
+            MatchIndependentOrder(0, beforeCount);
+            MatchIndependentOrder(beforeCount, expectedWrites.Length - beforeCount);
+            void MatchIndependentOrder(int start, int length)
+            {
+                var expected = expectedWrites.Skip(start).Take(length).ToArray();
+                if (expected.Any(s => s.Access.Ordered || s.Access.ByteCount <= 0)
+                    || expected.Where((a, i) => expected.Skip(i + 1).Any(b =>
+                        (long)a.Offset < (long)b.Offset + b.Access.ByteCount
+                        && (long)b.Offset < (long)a.Offset + a.Access.ByteCount)).Any()) return;
+                var ordered = new ConstructorInitializationSummary.Store[length];
+                var used = new HashSet<ConstructorInitializationSummary.Store>();
+                for (var i = 0; i < length; i++)
+                {
+                    if (writes[start + i] is not { OpCode: OpCode.Move,
+                            Operands: [FieldReference field, _] }
+                        || !ReferenceEquals(field.Local, receiver)) return;
+                    var matching = expected.SingleOrDefault(s => ReferenceEquals(s.Field, field.Field) && s.Offset == field.Offset);
+                    if (matching == null || !used.Add(matching)) return;
+                    ordered[i] = matching;
+                }
+                Array.Copy(ordered, 0, expectedWrites, start, length);
+            }
             var valid = true;
             for (var s = 0; s < summary.Stores.Length; s++)
             {
-                var write = writes[s]; var expected = summary.Stores[s];
+                var write = writes[s]; var expected = expectedWrites[s];
                 if (write is not { OpCode: OpCode.Move, Operands: [FieldReference field, var value] }
                     || !ReferenceEquals(field.Local, receiver) || !ReferenceEquals(field.Field, expected.Field)
                     || field.Offset != expected.Offset || write.MemoryAccessSize != expected.Access.ByteCount
@@ -101,4 +131,9 @@ internal static class InlinedConstructorRecovery
     private static bool SameIntegerRepresentation(TypeAnalysisContext? actual, TypeAnalysisContext expected)
         => actual?.FullName is "System.Int32" or "System.UInt32" && expected.FullName is "System.Int32" or "System.UInt32"
             || actual?.FullName is "System.Int64" or "System.UInt64" && expected.FullName is "System.Int64" or "System.UInt64";
+
+    private static bool AssignableReference(LocalVariable actual, TypeAnalysisContext expected)
+        => actual.ReferenceTypeResolution is not { HasConflict: true } and not { PendingSource: true }
+            && ReferenceTypeConstraints.IsReference(actual.Type) && ReferenceTypeConstraints.IsReference(expected)
+            && ReferenceTypeConstraints.Assignable(actual.Type, expected);
 }

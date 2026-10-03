@@ -476,6 +476,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         try { ConstantBranchFolder.RunPostSsa(this); }
         finally { InstructionEvidence?.EndStage(); }
         Analysis.LocalVariables.Watch(this, "ConstantBranchFolder.RunPostSsa");
+        LateReturnCarrierRecovery.Run(this);
+        Analysis.LocalVariables.Watch(this, "LateReturnCarrierRecovery.Run");
         ManagedFieldAccessRecovery.Run(this);
         Analysis.LocalVariables.Watch(this, "ManagedFieldAccessRecovery.Run");
         DeadCodeEliminator.Run(this);

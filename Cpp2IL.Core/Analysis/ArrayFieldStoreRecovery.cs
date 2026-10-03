@@ -16,6 +16,32 @@ internal static class ArrayFieldStoreRecovery
     private sealed record Source(IOperand? Value, Instruction? Read, LocalVariable? Owner, List<Part>? Parts,
         IReadOnlyList<IOperand>? Constants = null, bool PackedBits = false);
 
+    // A vector lane may be materialized as integer bits only when its consumer
+    // has a complete, checked destination span. Share this proof with the native
+    // load recovery so neither pass depends on the other guessing a struct type.
+    internal static bool CanStorePackedWord(Instruction store, MatchContext context)
+    {
+        var width = store.MemoryAccessSize;
+        return store is { OpCode: OpCode.Move, Operands: [MemoryOperand memory, _] }
+            && PackedWordAccess(store, width)
+            && AggregateArrayStoreRecovery.CheckedRegion(memory, width, store, context) is { } region
+            && Region(region.Element, region.Offset, width, context.Method.AppContext.Binary.PointerSizeBytes, 0, true) is { } parts
+            && IntegralSpan(parts, width);
+    }
+
+    private static bool PackedWordAccess(Instruction store, int width) => width is 4 or 8
+        && (store.NativeMemoryAccess is { Floating: false, Ordered: false, Signed: false } native
+                && native.ByteCount == width && native.RegisterWidth == width * 8
+            || store.NativeMemoryAccess == null && store.NativeMemoryLane is { Ordered: false } lane
+                && lane.ByteCount == width && lane.TransferByteCount is 16 or 32
+                && lane.Offset >= 0 && lane.Offset % width == 0 && lane.Offset <= lane.TransferByteCount - width);
+
+    private static bool IntegralSpan(List<Part> parts, int width) => parts.Count > 1
+        && parts.All(p => p.Type.FullName is "System.Byte" or "System.SByte" or "System.Char"
+            or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
+        && parts.Sum(p => p.Size) == width
+        && parts.Select((p, i) => p.Offset == parts[0].Offset + parts.Take(i).Sum(x => x.Size)).All(x => x);
+
     // Preserve the native scalar width before later typing can turn it into the enclosing struct.
     // An ArrayAccess starts at offset zero; a proved byte-stride address can name a nested field.
     internal static bool RecoverScalarElements(MethodAnalysisContext method)
@@ -179,12 +205,7 @@ internal static class ArrayFieldStoreRecovery
         if (destination.Count > 1 && context.Method.AppContext.Binary.IsLittleEndian
             && value is LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" } bits
             && TypeSizes.UnboxedSize(bits.Type!, pointerSize) == width
-            && store.NativeMemoryAccess is { Floating: false, Ordered: false, Signed: false } native
-            && native.ByteCount == width && native.RegisterWidth == width * 8
-            && destination.All(p => p.Type.FullName is "System.Byte" or "System.SByte" or "System.Char"
-                or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
-            && destination.Sum(p => p.Size) == width
-            && destination.Select((p, i) => p.Offset == destination[0].Offset + destination.Take(i).Sum(x => x.Size)).All(x => x))
+            && PackedWordAccess(store, width) && IntegralSpan(destination, width))
             return new(value, null, null, null, PackedBits: true);
         // A proved complete value (e.g. a small struct array load) can populate fields of a different
         // enclosing type. Read the immutable local snapshot, never the source array again at the store.

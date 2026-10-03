@@ -318,6 +318,9 @@ public static class LocalVariables
             changed |= Step(IntegerAggregateReferenceProjection.Run(method), "IntegerAggregateReferenceProjection");
             changed |= Step(PackedIntegerOperandRecovery.Run(method), "PackedIntegerOperandRecovery");
             changed |= Step(PropagateTypesOnce(method), "PropagateTypesOnce");
+            // Keep the original complete-load width while projecting packed Nullable
+            // fields; later copy propagation may inline the captured value into its uses.
+            changed |= Step(NullablePackedFieldRecovery.Run(method), "NullablePackedFieldRecovery");
             changed |= Step(IntegerWordExtractionRecovery.Run(method), "IntegerWordExtractionRecovery");
         }
 
