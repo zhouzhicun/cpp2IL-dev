@@ -91,7 +91,7 @@ internal static class CilCallFinally
         }
     }
 
-    private static bool HasEmptyEntryStack(CilMethodBody body, CilInstruction entry)
+    internal static bool HasEmptyEntryStack(CilMethodBody body, CilInstruction entry)
     {
         var code = body.Instructions;
         var indices = new Dictionary<CilInstruction, int>(ReferenceEqualityComparer.Instance);
@@ -138,7 +138,7 @@ internal static class CilCallFinally
         return heights.TryGetValue(wanted, out var incoming) && incoming == 0;
     }
 
-    private static bool Balanced(IReadOnlyList<CilInstruction> group, CilMethodBody body)
+    internal static bool Balanced(IReadOnlyList<CilInstruction> group, CilMethodBody body)
     {
         var depth = 0;
         foreach (var i in group)

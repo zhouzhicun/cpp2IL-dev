@@ -83,6 +83,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             return;
         }
 
+        var emitted = false;
         try
         {
             Interlocked.Increment(ref TotalMethodCount);
@@ -99,9 +100,14 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             else
                 IlGenerator.GenerateIl(methodContext, methodDefinition);
 
+            // Detect dangling branch/handler targets while this method can still be
+            // replaced by an explicit recovery-failure body, before module serialization.
+            methodDefinition.CilMethodBody?.VerifyLabels(calculateOffsets: true);
+
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));
 
             Interlocked.Increment(ref SuccessfulMethodCount);
+            emitted = true;
         }
         catch (Exception e)
         {
@@ -118,6 +124,10 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 Logger.ErrorNewline($"Decompiling {methodContext.FullName} failed: {detail}");
             
             FillFailedMethodBody(methodDefinition, methodContext.UnderlyingPointer, detail);
+        }
+        finally
+        {
+            Analysis.IterationDiagnostics.MethodFinished(methodContext, emitted);
         }
 
         methodContext.ReleaseAnalysisData();

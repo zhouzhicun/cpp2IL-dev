@@ -162,6 +162,39 @@ public class RuntimeSizedCopyTests
         Assert.That(run.Invoke(null,[receiver]),Is.EqualTo(9));
     }
 
+    [TestCase("exact",true)] [TestCase("wrong-field-type",false)] [TestCase("escaped",false)]
+    public void PrivateBufferCanWriteAProvenFieldAtItsConsumer(string variant,bool expected)
+    {
+        var type=_app.SystemTypes.SystemInt32Type;
+        var owner=new InjectedTypeAnalysisContext(_app.Assemblies.First(),"Independent","WrittenBuffer"+Guid.NewGuid().ToString("N"),
+            _app.SystemTypes.SystemObjectType,TypeAttributes.Public);
+        var field=owner.InjectFieldContext("value",variant=="wrong-field-type" ? _app.SystemTypes.SystemInt64Type : type,FieldAttributes.Public);
+        var method=owner.InjectMethodContext("Run",type,MethodAttributes.Public|MethodAttributes.Static,owner,type);
+        var receiver=Local("owner",owner);receiver.ParameterIndex=0;
+        var input=Local("input",type);input.ParameterIndex=1;
+        var result=Local("result",type);var frame=Local("stack_-40");var sum=Local("sum");var aligned=Local("aligned");var buffer=Local("buffer");
+        var member=new FieldReference(field,receiver,-1);
+        var first=new Instruction(3,OpCode.Call,new Immediate(1),Local("nativeResult"),buffer,new AddressOf(input),new RuntimeTypeSize(type))
+            {NativePrototype=NativeCallPrototype.Find("memcpy"),Address=0x1000};
+        var second=new Instruction(4,OpCode.Call,new Immediate(1),Local("copyReturn"),new AddressOf(member),buffer,new RuntimeTypeSize(type))
+            {NativePrototype=NativeCallPrototype.Find("memcpy"),Address=0x1004};
+        List<Instruction> code=[new(0,OpCode.Add,sum,new RuntimeTypeSize(type),new Immediate(15)){IntegerArithmeticWidth=64},
+            new(1,OpCode.And,aligned,sum,new Immediate(0x1FFFFFFF0)){IntegerArithmeticWidth=64},
+            new(2,OpCode.Subtract,buffer,new AddressOf(frame),aligned){IntegerArithmeticWidth=64},first,second,
+            new(5,OpCode.Move,result,member),new(6,OpCode.Return,result)];
+        if(variant=="escaped")code.Insert(4,new(7,OpCode.CallVoid,new Immediate(123),buffer));
+        method.Locals=[receiver,input,result,frame,sum,aligned,buffer];method.ParameterLocals=[receiver,input];method.ControlFlowGraph=new(code);
+        Assert.That(RuntimeSizedCopyRecovery.Run(method),Is.EqualTo(expected));
+        if(!expected)return;
+        Assert.That(second.OpCode,Is.EqualTo(OpCode.Move));Assert.That(second.Address,Is.EqualTo(0x1004));
+        Assert.That(second.Operands[0],Is.SameAs(member));
+        DeadCodeEliminator.Run(method.ControlFlowGraph!);
+        var run=new AggregateExecutionHarness(_app).Emit(method).GetMethod("Run")!;
+        var instance=System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(run.GetParameters()[0].ParameterType);
+        Assert.That(run.Invoke(null,[instance,456]),Is.EqualTo(456));
+        Assert.That(instance.GetType().GetField("value")!.GetValue(instance),Is.EqualTo(456));
+    }
+
     [TestCase("exact", true)] [TestCase("no-layout", false)] [TestCase("offset", false)]
     [TestCase("wide", false)] [TestCase("signed", false)] [TestCase("ordered", false)] [TestCase("instance", false)]
     public void SizeRequiresExactRuntimeClassAndUnsignedWordAccess(string variant, bool expected)

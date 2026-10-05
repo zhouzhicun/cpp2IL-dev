@@ -15,6 +15,10 @@ namespace Cpp2IL.Core.Analysis;
 internal sealed record ConstructorInitializationSummary(MethodAnalysisContext BaseConstructor,
     ConstructorInitializationSummary.Value[] BaseArguments, ConstructorInitializationSummary.Store[] Stores)
 {
+    // Calls are replayed by the constructor, not discarded as bookkeeping. Keep
+    // their order and arguments; no field store may move across this boundary.
+    internal sealed record Call(MethodAnalysisContext Method, Value[] Arguments);
+    internal Call[] PostInitializationCalls { get; init; } = [];
     internal sealed record Value(int Parameter, IOperand? Constant, int Width, long ThisOffset = 0); // -1 this, -2 constant, -3 unknown
     internal sealed record Store(FieldAnalysisContext Field, int Offset, NativeMemoryAccess Access, Value Value, bool BeforeBase = false);
     private sealed record Cached(ConstructorInitializationSummary? Summary);
@@ -31,10 +35,25 @@ internal sealed record ConstructorInitializationSummary(MethodAnalysisContext Ba
             isolated.EnsureRawBytes();
             if (isolated.RawBytes.Length is <= 0 or > 1024) return new(null);
             var isa = new NewArmV8InstructionSet();
-            return new(Read(c, isa.GetIsilFromMethod(isolated), isa.GetParameterOperandsFromMethod(isolated)));
+            return new(Read(c, isa.GetIsilFromMethod(isolated), isa.GetParameterOperandsFromMethod(isolated), UnusedHiddenInput));
         }
         catch (Exception) { return new(null); } // Missing/unsupported native evidence does not prove an initializer.
     }).Summary;
+
+    private static bool UnusedHiddenInput(MethodAnalysisContext callee, IOperand input)
+    {
+        if (callee.Definition == null || callee.DeclaringType == null || callee.UnderlyingPointer == 0
+            || callee.GenericParameters.Count != 0 || callee.DeclaringType.HasAnyGenericParameters()
+            || input is not Register register) return false;
+        // Query an isolated body and the actual ABI lane. A non-generic signature
+        // alone does not prove that its hidden MethodInfo parameter is unread.
+        var isolated = new MethodAnalysisContext(callee.Definition, callee.DeclaringType);
+        isolated.EnsureRawBytes();
+        var parameters = new NewArmV8InstructionSet().GetParameterOperandsFromMethod(isolated);
+        return parameters.LastOrDefault() is Register hidden && hidden.Name == register.Name
+            && hidden.Name.StartsWith("X") && int.TryParse(hidden.Name.Substring(1), out var number)
+            && Arm64IncomingRegisterUse.IsUnused(isolated, number);
+    }
 
     internal static bool SameType(TypeAnalysisContext? a, TypeAnalysisContext? b) => a != null && b != null
         && a.FullName == b.FullName && ReferenceEquals(a.DeclaringAssembly, b.DeclaringAssembly);
@@ -57,7 +76,7 @@ internal sealed record ConstructorInitializationSummary(MethodAnalysisContext Ba
     private static bool Floating(TypeAnalysisContext type) => type.FullName is "System.Single" or "System.Double";
 
     internal static ConstructorInitializationSummary? Read(MethodAnalysisContext constructor, IReadOnlyList<Instruction> body,
-        IReadOnlyList<IOperand> parameters)
+        IReadOnlyList<IOperand> parameters, Func<MethodAnalysisContext, IOperand, bool>? unusedHidden = null)
     {
         var owner = constructor.DeclaringType;
         if (owner == null || owner.IsValueType || owner.IsInterface || owner.IsAbstract || owner.HasAnyGenericParameters()
@@ -73,6 +92,7 @@ internal sealed record ConstructorInitializationSummary(MethodAnalysisContext Ba
         }
         var stack = new Dictionary<(long Offset, int Size), Value>();
         var stores = new List<Store>();
+        var calls = new List<Call>();
         long sp = 0;
         MethodAnalysisContext? baseConstructor = null;
         Value[]? baseArguments = null;
@@ -80,7 +100,18 @@ internal sealed record ConstructorInitializationSummary(MethodAnalysisContext Ba
         void ClobberCallRegisters()
         {
             for (var r = 0; r <= 18; r++) registers.Remove("X" + r);
-            for (var r = 0; r < 32; r++) if (r < 8 || r >= 16) registers.Remove("V" + r);
+            registers.Remove("X30");
+            for (var r = 0; r < 32; r++)
+            {
+                if (r < 8 || r >= 16)
+                {
+                    registers.Remove("V" + r);
+                    registers.Remove("V" + r + "_L");
+                }
+                // AAPCS64 preserves only the low 64 bits of V8-V15. Synthetic
+                // lane aliases must obey the same clobbers as the physical bank.
+                registers.Remove("V" + r + "_H");
+            }
         }
         Value Source(IOperand source) => source switch
         {
@@ -90,8 +121,14 @@ internal sealed record ConstructorInitializationSummary(MethodAnalysisContext Ba
             DoubleLiteral d => new(-2, d, 64),
             _ => new(-3, null, 0)
         };
-        bool Compatible(Value value, TypeAnalysisContext type)
+        bool Compatible(Value value, TypeAnalysisContext type, bool allowThis = false)
         {
+            if (allowThis && value is { Parameter: -1, ThisOffset: 0, Width: 64 })
+            {
+                for (var ancestor = owner; ancestor != null; ancestor = ancestor.BaseType)
+                    if (SameType(ancestor, type)) return true;
+                return false;
+            }
             if (value.Parameter >= 0) return SameType(constructor.Parameters[value.Parameter].ParameterType, type)
                 && value.Width >= Width(type);
             return value is { Parameter: -2, Constant: Immediate i } && !Floating(type)
@@ -123,6 +160,23 @@ internal sealed record ConstructorInitializationSummary(MethodAnalysisContext Ba
             if (instruction.OpCode == OpCode.CallVoid)
             {
                 var callee = instruction.Operands[0] as MethodAnalysisContext ?? instruction.PreResolvedMethod;
+                if (baseConstructor != null && callee is { IsVoid: true, DeclaringType: { } declaring }
+                    && callee.Name != ".ctor" && callee.GenericParameters.Count == 0
+                    && !declaring.HasAnyGenericParameters())
+                {
+                    var argumentTypes = (callee.IsStatic ? Enumerable.Empty<TypeAnalysisContext>() : new[] { declaring })
+                        .Concat(callee.Parameters.Select(p => p.ParameterType)).ToArray();
+                    if (instruction.Operands.Count < argumentTypes.Length + 1
+                        || instruction.Operands.Count > argumentTypes.Length + 2
+                        || instruction.Operands.Count == argumentTypes.Length + 2
+                            && Source(instruction.Operands[^1]) is not { Parameter: -2, Constant: Immediate { Value: 0 } }
+                            && unusedHidden?.Invoke(callee, instruction.Operands[^1]) != true) return null;
+                    var arguments = instruction.Operands.Skip(1).Take(argumentTypes.Length).Select(Source).ToArray();
+                    if (arguments.Where((v, p) => !Compatible(v, argumentTypes[p], true)).Any()) return null;
+                    calls.Add(new(callee, arguments));
+                    ClobberCallRegisters();
+                    continue;
+                }
                 if (baseConstructor != null || callee is not { Name: ".ctor", IsStatic: false, IsVoid: true }
                     || callee.DeclaringType == null || callee.GenericParameters.Count != 0 || callee.DeclaringType.HasAnyGenericParameters()) return null;
                 var ancestor = owner.BaseType;
@@ -183,6 +237,7 @@ internal sealed record ConstructorInitializationSummary(MethodAnalysisContext Ba
                 }
                 if (destination is not MemoryOperand { Base: var through, Index: null, Scale: 0 } address
                     || through == null || Source(through).Parameter != -1 || address.Addend < 0 || address.Addend > int.MaxValue) return null;
+                if (calls.Count != 0) return null;
                 var fieldOffset = Source(through).ThisOffset + address.Addend;
                 var fields = new List<FieldAnalysisContext>();
                 for (var type = owner; type != null; type = type.BaseType)
@@ -206,6 +261,7 @@ internal sealed record ConstructorInitializationSummary(MethodAnalysisContext Ba
             else if (value.Width > moveWidth) value = new(-3, null, 0);
             registers[result.Name] = value;
         }
-        return returned && baseConstructor != null ? new(baseConstructor, baseArguments!, stores.ToArray()) : null;
+        return returned && baseConstructor != null ? new(baseConstructor, baseArguments!, stores.ToArray())
+            { PostInitializationCalls = calls.ToArray() } : null;
     }
 }

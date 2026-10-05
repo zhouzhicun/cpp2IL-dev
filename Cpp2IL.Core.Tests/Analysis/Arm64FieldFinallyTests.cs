@@ -1,13 +1,66 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
+using System.Text.Json;
 using Cpp2IL.Core.Utils;
 using Disarm;
+using Disarm.InternalDisassembly;
 
 namespace Cpp2IL.Core.Tests.Analysis;
 
 public class Arm64FieldFinallyTests
 {
+    [TestCase(false)] [TestCase(true)]
+    public void MultiCallRegionFixtureRequiresEveryExceptionalReset(bool corruptForeignStore)
+    {
+        using var fixture = JsonDocument.Parse(File.ReadAllText(Path.Combine(TestContext.CurrentContext.TestDirectory, "Fixtures", "field-region-finally.json")));
+        var frame = JsonSerializer.Deserialize<ElfUnwindIndex.Frame>(fixture.RootElement.GetProperty("frame").GetRawText())!;
+        var bytes = Convert.FromHexString(fixture.RootElement.GetProperty("rawHex").GetString()!);
+        if (corruptForeignStore) BitConverter.GetBytes(0xd503201fU).CopyTo(bytes, (int)(0xF64994-frame.Start));
+        var code = Disassembler.Disassemble(bytes, frame.Start, new(true,true,false)).ToList();
+        var primary = frame.CallSites.Where(s => s.LandingPad != 0 && s.End <= 0xF64924).ToArray();
+        var uses = primary.SelectMany(s => code.Where(i => i.Address >= s.Start && i.Address < s.End).Select(i => i.Address)).ToArray();
+        Assert.That(Arm64TransparentFinally.ArgumentCapture(code, uses, Arm64Register.X0, Arm64Register.X19), Is.True);
+        var proof = Arm64TransparentFinally.Describe(code, frame,
+            a => a switch { 0x21B97B0 => "__cxa_begin_catch", 0x21B97C0 => "__cxa_end_catch", _ => null },
+            (a,t) => a == 0xE18A44 && t == 35388104, a => a == 0xCCE064,
+            _ => false, _ => null, _ => false, a => BitConverter.ToUInt32(bytes, (int)(a-frame.Start)),
+            resume:a => a == 0xEFCC08, initialThis:r => r==Arm64Register.X19,
+            field:(offset,width) => offset==0xF8 && width==1);
+        Assert.That(proof != null, Is.EqualTo(!corruptForeignStore));
+    }
+
+    private static TransparentFinallyProof? ProveWhole(uint[] words, bool receiver = true, bool field = true, bool resume = true)
+        => Arm64TransparentFinally.Describe(Disassembler.Disassemble(words.SelectMany(BitConverter.GetBytes).ToArray(),0x1000,new(true,true,false)).ToList(),
+            Frame(), a => a switch { 0x3000 => "__cxa_begin_catch", 0x4000 => "__cxa_end_catch", _ => null },
+            (a,t) => a == 0x5000 && t == 0x9000, a => a == 0x7000, _ => false, _ => null, _ => false,
+            a => words[(a-0x1000)/4], resume:a => resume && a==0x6000,
+            initialThis:r => receiver && r==Arm64Register.X19, field:(offset,width) => field && offset==0x28 && width==1);
+
+    [Test] public void CompleteFieldProofRequiresManagedForeignAndSecondaryCleanup()
+    {
+        var proof=ProveWhole(Body(true));
+        Assert.That(proof?.FieldClear, Is.EqualTo(new NativeFieldClear(0x28,1)));
+        Assert.That(ProveWhole(Body(true),receiver:false),Is.Null);
+        Assert.That(ProveWhole(Body(true),field:false),Is.Null);
+        Assert.That(ProveWhole(Body(true),resume:false),Is.Null);
+    }
+
+    [TestCase(14,0xd503201fU)] // managed path skips reset
+    [TestCase(18,0xd503201fU)] // foreign path skips reset
+    [TestCase(20,0xd503201fU)] // secondary cleanup skips reset
+    [TestCase(18,0x3900a67fU)] // another field
+    [TestCase(18,0xb9002a7fU)] // another store width
+    [TestCase(18,0x3900a27eU)] // nonzero register instead of ZR
+    [TestCase(16,0xaa1303e0U)] // wrong exception object
+    [TestCase(10,0x540000c1U)] // foreign entry goes straight to rethrow
+    public void WholeFieldProofRejectsMismatchedOrMissingEffects(int index,uint word)
+    {
+        var words=Body(true);words[index]=word;
+        Assert.That(ProveWhole(words),Is.Null);
+    }
+
     private static uint Bl(int index, uint address) => 0x94000000U | ((address - (0x1000U + (uint)index * 4)) >> 2 & 0x3ffffff);
     private static uint ZeroBranch(int from, int to, bool nonzero = false)
         => (nonzero ? 0xb5000000U : 0xb4000000U) | ((uint)(to - from) & 0x7ffff) << 5 | 20U;

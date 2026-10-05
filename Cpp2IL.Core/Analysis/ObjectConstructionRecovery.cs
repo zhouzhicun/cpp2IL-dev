@@ -80,6 +80,22 @@ internal static class ObjectConstructionRecovery
             {
                 inlined = InlinedConstructorRecovery.Find(method, type, call, summaries);
                 if (inlined == null) continue;
+                if (inlined.Calls.Length != 0)
+                {
+                    // Fusing observable calls at newobj must not move an exception
+                    // from one native protected region to another.
+                    if (method.NativeUnwindIssue != null) continue;
+                    if (method.NativeUnwindInfo is { } frame)
+                    {
+                        if (frame.ExceptionDataIssue != null || frame.ActionDataIssue != null
+                            || allocation.Address < frame.Start || allocation.Address >= frame.End) continue;
+                        var sitesAtAllocation = frame.CallSites.Where(s => allocation.Address >= s.Start && allocation.Address < s.End).ToArray();
+                        if (sitesAtAllocation.Length > 1 || inlined.Calls.Append(call).Any(c =>
+                            c.Address < frame.Start || c.Address >= frame.End
+                            || !frame.CallSites.Where(s => c.Address >= s.Start && c.Address < s.End)
+                                .Select(s => (s.LandingPad, s.Action)).SequenceEqual(sitesAtAllocation.Select(s => (s.LandingPad, s.Action))))) continue;
+                    }
+                }
                 constructor = inlined.Constructor;
             }
             var dominance = new DominatorInfo(cfg);
@@ -202,7 +218,7 @@ internal static class ObjectConstructionRecovery
             allocation.SetOperands(new List<IOperand> { receiver, constructor }.Concat(arguments.Select(a => a!)).ToList());
             call.OpCode = OpCode.Nop; call.SetOperands(); changed = true;
             if (inlined != null)
-                foreach (var store in inlined.Stores) { store.OpCode = OpCode.Nop; store.SetOperands(); }
+                foreach (var effect in inlined.Stores.Concat(inlined.Calls)) { effect.OpCode = OpCode.Nop; effect.SetOperands(); }
 
             bool TryConstructAtCall()
             {

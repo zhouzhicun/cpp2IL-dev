@@ -43,8 +43,11 @@ internal static class RuntimeFieldMetadataRecovery
                 instruction.OpCode = OpCode.Move; instruction.SetOperands(next, handle); next.Type = handle;
                 changed = true; context = null; continue;
             }
-            if (instruction is not { OpCode: OpCode.Call, NativeHelperSummary.Kind: NativeHelperKind.InstanceFieldAddress,
-                    Operands: [_, LocalVariable returned, var instance, var fieldOperand] }) continue;
+            var write = instruction.NativeHelperSummary?.Kind == NativeHelperKind.InstanceFieldWrite;
+            if (instruction.OpCode != OpCode.Call || instruction.Operands.Count != (write ? 6 : 4)
+                || !write && instruction.NativeHelperSummary?.Kind != NativeHelperKind.InstanceFieldAddress
+                || instruction.Operands[1] is not LocalVariable returned) continue;
+            var instance = instruction.Operands[2]; var fieldOperand = instruction.Operands[3];
             context ??= new MatchContext(method);
             if (Handle(fieldOperand, instruction, context) is not { RepresentedField: var member }
                 || member.IsStatic || member.Attributes.HasFlag(System.Reflection.FieldAttributes.Literal)) continue;
@@ -59,9 +62,22 @@ internal static class RuntimeFieldMetadataRecovery
                 || !context.MultiplyDefined.Contains(receiver) && context.Definitions.TryGetValue(receiver, out var creation)
                     && creation.OpCode == OpCode.Newobj && context.Dominates(creation, instruction);
             if (!nonNull || receiverType == null || !ReferenceTypeConstraints.Assignable(receiverType, member.DeclaringType)) continue;
+            var address = new AddressOf(new FieldReference(member, receiver, -1));
+            if (write)
+            {
+                // The helper zero-extends W3 before memcpy. Require its complete uint32 runtime
+                // size here; a wider arbitrary count must not bypass that truncation.
+                if (RuntimeSizedCopyRecovery.ResolveSize(instruction.Operands[5], instruction, context) is not { } size
+                    || !ReferenceTypeConstraints.Same(size.Type, member.FieldType)) continue;
+                var source = instruction.Operands[4];
+                instruction.SetOperands(instruction.Operands[0], returned, address, source, size);
+                instruction.NativeHelperSummary = null;
+                instruction.NativePrototype = NativeCallPrototype.Find("memcpy");
+                changed = true; context = null; continue;
+            }
             instruction.OpCode = OpCode.Move;
             // A runtime table establishes field identity, not a constant generic native offset.
-            instruction.SetOperands(returned, new AddressOf(new FieldReference(member, receiver, -1)));
+            instruction.SetOperands(returned, address);
             returned.Type = new ByRefTypeAnalysisContext(member.FieldType);
             changed = true; context = null;
         }

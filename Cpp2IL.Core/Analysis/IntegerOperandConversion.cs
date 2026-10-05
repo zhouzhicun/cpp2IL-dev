@@ -31,6 +31,20 @@ internal static class IntegerOperandConversion
     public static Plan For(Instruction instruction)
     {
         if (instruction.Operands is not [var destination, var left, var right]) return default;
+        // Address arithmetic consumes a native integer displacement. Reading a W value
+        // as X zero-extends its 32 bits; an addressless managed p + signed i instead
+        // retains the signed displacement. Pointer width comes from the target binary.
+        if (destination is LocalVariable { Type: { } addressType } && Inference.PointerArithmeticInferrer.Pointer(destination)
+            && Inference.PointerArithmeticInferrer.TryGetPointerOperand(instruction, addressType.AppContext.Binary.PointerSizeBytes, out var pointer)
+            && Inference.PointerArithmeticInferrer.Pointer(pointer))
+        {
+            var pointerOnLeft = ReferenceEquals(pointer, left);
+            var offset = pointerOnLeft ? right : left;
+            var zeroExtend = Width(offset) == 32 && offset is not Immediate
+                && (instruction.IntegerArithmeticWidth == 64 || Unsigned(offset));
+            var conversion = zeroExtend ? CilOpCodes.Conv_U : CilOpCodes.Conv_I;
+            return pointerOnLeft ? new(null, conversion, null) : new(conversion, null, null);
+        }
         var a = Width(left); var b = Width(right); var d = Width(destination);
         if (a == 0 || b == 0) return default; // floats, references, pointers and unknowns require other rules
         var shift = instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned;

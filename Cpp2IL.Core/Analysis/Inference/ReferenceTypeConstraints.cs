@@ -7,7 +7,8 @@ using Cpp2IL.Core.Utils;
 namespace Cpp2IL.Core.Analysis.Inference;
 
 /// <summary>A producer fact or a use-site bound, with the native instruction retained for diagnostics.</summary>
-public sealed record ReferenceTypeEvidence(TypeAnalysisContext Type, int Priority, string Rule, ulong Address);
+public sealed record ReferenceTypeEvidence(TypeAnalysisContext Type, int Priority, string Rule, ulong Address,
+    Instruction? UseSite = null);
 
 public sealed record ReferenceTypeResolution(TypeAnalysisContext? Type, bool HasConflict,
     IReadOnlyList<ReferenceTypeEvidence> Evidence, bool PendingSource = false);
@@ -19,15 +20,23 @@ public sealed record ReferenceTypeResolution(TypeAnalysisContext? Type, bool Has
 /// </summary>
 public static class ReferenceTypeConstraints
 {
-    private const int ReturnBound = 10, UseBound = 20, Producer = 30, Exact = 40;
+    private const int ReturnBound = 10, UseBound = 20, Exact = 40;
+    internal const int Producer = 30;
 
     public static bool IsReference(TypeAnalysisContext? type) => type is { IsValueType: false }
         and not (GenericParameterTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
         && !LocalVariables.IsMetadataHandle(type);
 
-    internal static bool Allows(LocalVariable local, TypeAnalysisContext? proposed) =>
-        local.ReferenceTypeResolution is not { } resolution || proposed == null
-        || !resolution.PendingSource && Same(resolution.Type, proposed);
+    internal static bool Allows(LocalVariable local, TypeAnalysisContext? proposed)
+    {
+        // SSA destruction may release a constraint group with several definitions.
+        // The public parameter contract survives that release: a narrowed temporary
+        // on one branch must never retype the shared entry parameter on every branch.
+        if ((local.IsThis || local.ParameterIndex >= 0) && local.Type != null && proposed != null
+            && !Same(local.Type, proposed)) return false;
+        return local.ReferenceTypeResolution is not { } resolution || proposed == null
+            || !resolution.PendingSource && Same(resolution.Type, proposed);
+    }
 
     public static bool Run(MethodAnalysisContext method)
     {
@@ -114,15 +123,17 @@ public static class ReferenceTypeConstraints
                 parent[Root(to)] = Root(from);
 
         var facts = new Dictionary<LocalVariable, List<ReferenceTypeEvidence>>();
-        void Add(LocalVariable local, TypeAnalysisContext? type, int priority, string rule, ulong address = 0)
+        void Add(LocalVariable local, TypeAnalysisContext? type, int priority, string rule, ulong address = 0,
+            Instruction? useSite = null)
         {
             if (!eligible.Contains(local) || !IsReference(type)) return;
             // Object is a weak static bound, except for an exact allocation/box/branch join.
             if (type!.FullName == "System.Object" && priority != Exact) priority = priority >= Producer ? 1 : 0;
             var root = Root(local);
             if (!facts.TryGetValue(root, out var list)) facts[root] = list = [];
-            if (!list.Any(f => f.Priority == priority && f.Rule == rule && f.Address == address && Same(f.Type, type)))
-                list.Add(new(type, priority, rule, address));
+            if (!list.Any(f => f.Priority == priority && f.Rule == rule && f.Address == address
+                && ReferenceEquals(f.UseSite, useSite) && Same(f.Type, type)))
+                list.Add(new(type, priority, rule, address, useSite));
         }
 
         foreach (var local in eligible)
@@ -208,10 +219,10 @@ public static class ReferenceTypeConstraints
                     Add(dest, array.ElementType, Producer, "array-load", at);
                     break;
                 case { OpCode: OpCode.Move, Operands: [FieldReference field, LocalVariable value] }:
-                    Add(value, field.Field.FieldType, UseBound, "field-store", at);
+                    Add(value, field.Field.FieldType, UseBound, "field-store", at, instruction);
                     break;
                 case { OpCode: OpCode.Return, Operands: [LocalVariable value] }:
-                    Add(value, method.ReturnType, ReturnBound, "method-return", at);
+                    Add(value, method.ReturnType, ReturnBound, "method-return", at, instruction);
                     break;
                 case { OpCode: OpCode.Phi, Destination: LocalVariable dest }:
                     if (phiEvidence.TryGetValue(dest, out var types))
@@ -226,7 +237,7 @@ public static class ReferenceTypeConstraints
             if (instruction.Destination is LocalVariable result)
                 Add(result, signature.ResultType, Producer, "call-result", at);
             if (!callee.IsStatic && first < instruction.Operands.Count && instruction.Operands[first] is LocalVariable receiver)
-                Add(receiver, signature.ReceiverType, UseBound, "call-receiver", at);
+                Add(receiver, signature.ReceiverType, UseBound, "call-receiver", at, instruction);
             var start = first + (callee.IsStatic ? 0 : 1);
             for (var p = 0; p < callee.Parameters.Count && start + p < instruction.Operands.Count; p++)
             {
@@ -242,10 +253,11 @@ public static class ReferenceTypeConstraints
                         Add(storage, byref.ElementType, Producer, "byref-storage", at);
                 }
                 else if (argument is LocalVariable local)
-                    Add(local, signature.ParameterType(p), UseBound, "call-argument", at);
+                    Add(local, signature.ParameterType(p), UseBound, "call-argument", at, instruction);
             }
         }
 
+        ReferenceUseScope? useScope = null;
         foreach (var group in eligible.GroupBy(Root))
         {
             if (!facts.TryGetValue(group.Key, out var evidence) || !evidence.Any(f => f.Priority > 0))
@@ -253,19 +265,49 @@ public static class ReferenceTypeConstraints
                 foreach (var local in group) Release(local);
                 continue;
             }
-            var highest = evidence.Max(f => f.Priority);
+            var members = group.ToHashSet();
+            var groupPending = members.Any(l => definitions.TryGetValue(l, out var d) && Pending(d[0], members));
+            // A concrete producer describes the value on every copy edge. A consumer
+            // on one selector branch only describes executions reaching that use.
+            // Do not let it narrow the entry copy used by an unrelated sibling branch.
+            var hasProducer = evidence.Any(e => e.Priority >= Producer);
+            var strongestPriority = evidence.Max(e => e.Priority);
+            var strongestTypes = evidence.Where(e => e.Priority == strongestPriority).Select(e => e.Type).ToList();
+            var strongType = strongestTypes.FirstOrDefault(t => strongestTypes.All(bound => Assignable(t, bound)));
+            if (evidence.Any(e => e.UseSite != null
+                && (!hasProducer || strongType == null || !Assignable(strongType, e.Type))))
+            {
+                useScope ??= new ReferenceUseScope(method.ControlFlowGraph, definitions);
+                var applicable = members.ToDictionary(local => local, _ => new List<ReferenceTypeEvidence>());
+                // Visit each use region once while it is hot in the bounded scope
+                // cache. A member-first traversal would thrash on large copy groups
+                // with more use blocks than the cache can retain.
+                foreach (var fact in evidence)
+                    foreach (var local in members)
+                        if (fact.UseSite == null || useScope.Contains(local, fact.UseSite)) applicable[local].Add(fact);
+                foreach (var local in members)
+                {
+                    Apply([local], applicable[local], groupPending);
+                }
+            }
+            else Apply(members, evidence, groupPending);
+        }
+        return changed;
+
+        void Apply(IEnumerable<LocalVariable> targets, List<ReferenceTypeEvidence> evidence, bool groupPending)
+        {
+            var highest = evidence.Count == 0 ? 0 : evidence.Max(f => f.Priority);
             var strongest = evidence.Where(f => f.Priority == highest).Select(f => f.Type).ToList();
             // A candidate must satisfy every equally strong bound; picking the first gives order-dependent layouts.
             var selected = strongest.FirstOrDefault(t => strongest.All(bound => Assignable(t, bound)));
-            var conflict = selected == null || evidence.Any(e => e.Priority > 0 && !Assignable(selected, e.Type));
-            selected ??= method.AppContext.SystemTypes.SystemObjectType;
+            var conflict = highest > 0 && (selected == null || evidence.Any(e => e.Priority > 0 && !Assignable(selected, e.Type)));
+            if (highest > 0) selected ??= method.AppContext.SystemTypes.SystemObjectType;
             // A field/call producer may be resolved later in this very iteration. Do not let a weak consumer
             // guess bind its members irreversibly before that source has had a chance to provide its type.
             // This snapshot covers the whole copy group until the next solve, including fields rewritten mid-pass.
-            var members = group.ToHashSet();
-            var pending = highest < Producer && group.Any(l => definitions.TryGetValue(l, out var d) && Pending(d[0], members));
+            var pending = highest < Producer && groupPending;
             var resolution = new ReferenceTypeResolution(selected, conflict, evidence, pending);
-            foreach (var local in group)
+            foreach (var local in targets)
             {
                 // Signature locals describe the public managed contract, not a recovered temporary cast.
                 if (method.ParameterLocals.Contains(local))
@@ -278,7 +320,6 @@ public static class ReferenceTypeConstraints
                 if (!Same(local.Type, applied)) { local.Type = applied; changed = true; }
             }
         }
-        return changed;
     }
 
     private static bool Pending(Instruction instruction, HashSet<LocalVariable> copies) => instruction switch

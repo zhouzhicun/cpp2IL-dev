@@ -134,6 +134,10 @@ public static class IlGenerator
                 .CreateTypeReference("System", "Console")
                 .CreateMemberReference("WriteLine", MethodSignature.CreateStatic(factory.Void, [factory.String]));
 
+        // Close exceptional live-ins before emitting either the synthetic entry or
+        // handler. A rejected candidate is projected back to its ordinary CFG.
+        var managedCatch = Analysis.ManagedCatchRecovery.ForEmission(context);
+
         // Change branch targets to instructions
         foreach (var instruction in context.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions))
         {
@@ -219,6 +223,7 @@ public static class IlGenerator
         // Generate IL
         Dictionary<Instruction, List<CilInstruction>> instructionMap = [];
         Dictionary<Block, CilInstruction> blockEntryMap = [];
+        Dictionary<Block, int> blockStarts = [];
         List<(CilInstruction BranchInstruction, Block TargetBlock)> pendingBlockBranchFixups = [];
 
         // The structural entry is not emitted. Its successor is the executable entry even when
@@ -240,9 +245,11 @@ public static class IlGenerator
             if (block.Instructions.Count == 0)
                 continue;
 
+            if (managedCatch != null) blockStarts[block] = body.Instructions.Count;
+
             foreach (var instruction in block.Instructions)
             {
-                var generated = GenerateInstructions(instruction, context, definition, locals, writeLine);
+                var generated = GenerateInstructions(instruction, context, definition, locals, writeLine, managedCatch?.Plan);
                 instructionMap.Add(instruction, generated);
 
                 if (!blockEntryMap.ContainsKey(block) && generated.Count > 0)
@@ -253,6 +260,13 @@ public static class IlGenerator
             
             if (lastInstruction.OpCode == OpCode.ConditionalJump)
             {
+                if (ReferenceEquals(lastInstruction, managedCatch?.Plan.Gate))
+                {
+                    var normalEntry = new CilInstruction(CilOpCodes.Br, new CilInstructionLabel());
+                    body.Instructions.Add(normalEntry);
+                    pendingBlockBranchFixups.Add((normalEntry, managedCatch!.TryStart));
+                    continue;
+                }
                 var trueTarget = TryResolveJumpTargetBlock(lastInstruction, context.ControlFlowGraph);
                 var falseSuccessor = block.Successors.FirstOrDefault(s => s != trueTarget && s != context.ControlFlowGraph.ExitBlock);
                 // Removing empty blocks can merge the true and false edges. The remaining successor
@@ -283,6 +297,7 @@ public static class IlGenerator
 
             if (instruction.OpCode == OpCode.Jump || instruction.OpCode == OpCode.ConditionalJump)
             {
+                if (ReferenceEquals(instruction, managedCatch?.Plan.Gate)) continue;
                 if (instruction.OpCode == OpCode.Jump && instruction.Operands[0] is Block exitTarget && ReferenceEquals(exitTarget, context.ControlFlowGraph.ExitBlock))
                     continue; // emitted as a return above
 
@@ -324,7 +339,40 @@ public static class IlGenerator
             branchInstruction.Operand = new CilInstructionLabel(target);
         }
 
-        Arm64FieldFinally.Apply(context, definition, instructionMap);
+        var typedCatchEmitted = false;
+        if (managedCatch != null)
+        {
+            var starts = blockStarts.ToArray();
+            var regions = starts.Select((p, n) => (p.Key, Code: body.Instructions.Skip(p.Value)
+                .Take((n + 1 < starts.Length ? starts[n + 1].Value : body.Instructions.Count) - p.Value).ToArray()))
+                .ToDictionary(p => p.Key, p => p.Code);
+            var protectedCode = managedCatch.TryBlocks.SelectMany(b => regions.GetValueOrDefault(b, [])).ToArray();
+            var handlerCode = managedCatch.HandlerBlocks.SelectMany(b => regions.GetValueOrDefault(b, [])).ToArray();
+            // A diagnostic call is evidence of incomplete semantic lowering, not a
+            // substitute for a handler operation. Do not turn it into a claimed catch.
+            var complete = !protectedCode.Concat(handlerCode).Any(i => i.Operand is IMethodDescriptor called
+                && ReferenceEquals(called, writeLine))
+                && managedCatch.TryBlocks.SelectMany(b => b.Instructions).All(i =>
+                    i.Address >= managedCatch.Plan.Proof.ProtectedStart && i.Address < managedCatch.Plan.Proof.ProtectedEnd
+                    || instructionMap[i].All(NonThrowingCatchSetup));
+            var normalCil = ResolveBlockEntryInstruction(managedCatch.TryStart, blockEntryMap);
+            var applied = complete && normalCil != null && CilRegionCatch.TryApply(body, instructionMap[managedCatch.Plan.Gate][0],
+                normalCil, instructionMap[managedCatch.Plan.ExceptionValue][0],
+                managedCatch.Plan.Proof.CatchType.ToTypeSignature().ToTypeDefOrRef(), protectedCode, handlerCode,
+                added => instructionMap[managedCatch.Plan.ExceptionValue].AddRange(added));
+            typedCatchEmitted = applied;
+            if (!applied)
+            {
+                // TryApply is transactional. No ordinary edge enters this detached
+                // handler; remove its projection so its stloc cannot leave invalid IL.
+                var discard = CilRegionCatch.DiscardDetached(body, handlerCode);
+                foreach (var key in instructionMap.Where(p => p.Value.Any(discard.Contains)).Select(p => p.Key).ToArray())
+                    instructionMap.Remove(key);
+                context.AddWarning($"offset: 0x{managedCatch.Plan.Proof.HandlerStart:X} => Typed catch emission proof incomplete");
+            }
+        }
+
+        var exceptionIssue = NativeExceptionRecovery.Apply(context, definition, instructionMap, typedCatchEmitted);
         NativeSourceMap.Capture(context, instructionMap);
 
         // Add analysis warnings
@@ -332,7 +380,6 @@ public static class IlGenerator
         // The emitter does not yet cover all native exception regions, even after a partial finally recovery.
         // A clean normal path must not hide a discarded catch/finally. Put this diagnostic at
         // entry so ILSpy cannot drop it as unreachable text appended after the last return.
-        var exceptionIssue = NativeExceptionDiagnostics.Describe(context);
         if (exceptionIssue != null && !context.AnalysisWarnings.Contains(exceptionIssue))
             context.AddWarning(exceptionIssue);
         foreach (var warning in context.AnalysisWarnings)
@@ -421,7 +468,7 @@ public static class IlGenerator
     }
 
     private static List<CilInstruction> GenerateInstructions(Instruction instruction, MethodAnalysisContext context,
-        MethodDefinition method, EmissionLocals locals, IMethodDescriptor writeLine)
+        MethodDefinition method, EmissionLocals locals, IMethodDescriptor writeLine, Analysis.ManagedCatchRecovery.Plan? managedCatch = null)
     {
         _loweringInstruction = instruction;
         _loweringContext = context;
@@ -431,6 +478,16 @@ public static class IlGenerator
         var startIndex = instructions.Count;
 
         var module = method.DeclaringModule!;
+
+        if (ReferenceEquals(instruction, managedCatch?.Gate))
+        {
+            var gate = new CilInstruction(CilOpCodes.Nop); instructions.Add(gate); return [gate];
+        }
+        if (ReferenceEquals(instruction, managedCatch?.ExceptionValue))
+        {
+            var capture = new CilInstruction(CilOpCodes.Stloc, locals[(LocalVariable)instruction.Destination!]);
+            instructions.Add(capture); return [capture];
+        }
 
         switch (instruction.OpCode)
         {
@@ -1054,6 +1111,13 @@ public static class IlGenerator
 
                 if (integerConversion.Result is { } resultConversion)
                     instructions.Add(resultConversion);
+                // Managed-pointer arithmetic still produces a managed pointer. A native
+                // destination needs an explicit stack-category conversion before stloc.
+                var nativeAddressResult = DestinationType(instruction.Operands[0]);
+                if (IsNativePointerType(nativeAddressResult)
+                    && Analysis.Inference.PointerArithmeticInferrer.TryGetPointerOperand(instruction, nativeAddressResult!.AppContext.Binary.PointerSizeBytes, out var managedAddress)
+                    && ProducesManagedAddress(managedAddress))
+                    instructions.Add(CilOpCodes.Conv_U);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
@@ -1082,6 +1146,20 @@ public static class IlGenerator
         return instructions.ToList().GetRange(startIndex, instructions.Count - startIndex); // Return added IL
     }
     
+    // LSDA lists call-site extents, not a convex hull of a source try. Setup outside
+    // those extents may enter our region only when lowering introduced no new throw.
+    private static bool NonThrowingCatchSetup(CilInstruction instruction) => instruction.OpCode.Code is
+        CilCode.Nop or CilCode.Ret or CilCode.Br or CilCode.Br_S or CilCode.Brtrue or CilCode.Brtrue_S
+        or CilCode.Brfalse or CilCode.Brfalse_S or CilCode.Switch
+        or CilCode.Ldloc or CilCode.Ldloc_S or CilCode.Ldloc_0 or CilCode.Ldloc_1 or CilCode.Ldloc_2 or CilCode.Ldloc_3
+        or CilCode.Stloc or CilCode.Stloc_S or CilCode.Stloc_0 or CilCode.Stloc_1 or CilCode.Stloc_2 or CilCode.Stloc_3
+        or CilCode.Ldarg or CilCode.Ldarg_S or CilCode.Ldarg_0 or CilCode.Ldarg_1 or CilCode.Ldarg_2 or CilCode.Ldarg_3
+        or CilCode.Ldnull or CilCode.Ldc_I4 or CilCode.Ldc_I4_S or CilCode.Ldc_I4_M1 or CilCode.Ldc_I4_0
+        or CilCode.Ldc_I4_1 or CilCode.Ldc_I4_2 or CilCode.Ldc_I4_3 or CilCode.Ldc_I4_4 or CilCode.Ldc_I4_5
+        or CilCode.Ldc_I4_6 or CilCode.Ldc_I4_7 or CilCode.Ldc_I4_8 or CilCode.Ldc_I8 or CilCode.Ldc_R4 or CilCode.Ldc_R8
+        or CilCode.Ceq or CilCode.Cgt or CilCode.Cgt_Un or CilCode.Clt or CilCode.Clt_Un
+        or CilCode.Pop or CilCode.Dup;
+
     private static bool IsFloatingComparison(Instruction instruction) => instruction.Operands.Skip(1).Any(operand => operand switch
     {
         FloatLiteral or DoubleLiteral => true,
@@ -1346,6 +1424,11 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldnull);
                 break;
         }
+        // Keep addresses as managed references for ref consumers and for the native
+        // call pinning path (which loads without an expected type). Convert only at
+        // an explicit native-pointer boundary; this is not a lifetime/pinning proof.
+        if (IsNativePointerType(expectedType) && ProducesManagedAddress(operand))
+            instructions.Add(CilOpCodes.Conv_U);
         if (Analysis.IntegerOperandConversion.ForNarrowConsumer(operand, expectedType) is { } narrowing)
             instructions.Add(narrowing);
         else if (Analysis.IntegerOperandConversion.ForWideConsumer(operand, expectedType) is { } widening)
@@ -1514,6 +1597,14 @@ public static class IlGenerator
             RuntimeTypeSize size => size.Type.AppContext.SystemTypes.SystemUInt32Type,
             _ => null
         };
+
+    private static bool IsNativePointerType(TypeAnalysisContext? type)
+        => type is PointerTypeAnalysisContext || type?.FullName is "System.IntPtr" or "System.UIntPtr";
+
+    private static bool ProducesManagedAddress(IOperand operand)
+        => operand is AddressOf { Target: LocalVariable or FieldReference or ArrayAccess }
+            or LocalVariable { IsThis: true, Type.IsValueType: true }
+            || DestinationType(operand) is ByRefTypeAnalysisContext;
 
     // The instance a field is accessed on: an object reference, or for a struct local its address (stfld/ldfld on a
     // value type need a managed pointer to write through and to avoid copying the struct)

@@ -44,7 +44,7 @@ internal sealed class StructValueReadDetector(MatchContext context)
             if (source == null)
             {
                 type = region.Element;
-                size = TypeSizes.UnboxedSize(type, context.Method.AppContext.Binary.PointerSizeBytes);
+                size = NativeGenericValueSize.Get(context.Method, type, context.Method.AppContext.Binary.PointerSizeBytes);
                 if (size is <= 0 or > 4096 || ScalarMemoryRecovery.IsScalar(type)) return null;
                 source = region.Access;
             }

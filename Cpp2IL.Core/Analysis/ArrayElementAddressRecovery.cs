@@ -74,23 +74,35 @@ internal static class ArrayElementAddressRecovery
 
     // A native address may fold the array header into the index itself. Reuse
     // the exact checked-index proof instead of assuming a positive displacement.
-    internal static MemoryOperand? CheckedMemoryAccess(Instruction access, MemoryOperand memory, MatchContext context)
+    internal static MemoryOperand? CheckedMemoryAccess(Instruction access, MemoryOperand memory, MatchContext context,
+        bool allowGenericValueCopy = false)
     {
         var pointerSize = context.Method.AppContext.Binary.PointerSizeBytes;
+        var native = access.NativeMemoryAccess;
+        var lane = allowGenericValueCopy ? access.NativeMemoryLane : null;
         if (memory.Base is not LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array
-            || !Stable(array, context) || arrayType.ElementType.HasAnyGenericParameters()
-            || access.OpCode != OpCode.Move || access.NativeMemoryAccess is not { Ordered: false } native
-            || native.ByteCount != access.MemoryAccessSize || native.ByteCount <= 0) return null;
-        var size = arrayType.ElementType.IsValueType ? Size(arrayType.ElementType, pointerSize) : pointerSize;
-        if (size is <= 0 or > 4096 || native.ByteCount > size
-            || !arrayType.ElementType.IsValueType && (native.ByteCount != pointerSize || native.RegisterWidth != pointerSize * 8
+            || !Stable(array, context) || arrayType.ElementType.HasAnyGenericParameters() && !allowGenericValueCopy
+            || access.OpCode != OpCode.Move || access.MemoryAccessSize <= 0
+            || native != null && (native.Ordered || native.ByteCount != access.MemoryAccessSize)
+            || native == null && (lane is not { Ordered: false, Offset: >= 0, TransferByteCount: > 0 }
+                || lane.ByteCount != access.MemoryAccessSize || lane.Offset > lane.TransferByteCount - lane.ByteCount)) return null;
+        var generic = arrayType.ElementType.HasAnyGenericParameters();
+        var size = generic ? NativeGenericValueSize.Get(context.Method, arrayType.ElementType, pointerSize)
+            : arrayType.ElementType.IsValueType ? Size(arrayType.ElementType, pointerSize) : pointerSize;
+        var valueElement = arrayType.ElementType.IsValueType || generic && size > 0;
+        if (size is <= 0 or > 4096 || access.MemoryAccessSize > size
+            || !valueElement && (native == null || native.ByteCount != pointerSize || native.RegisterWidth != pointerSize * 8
                 || native.Signed || native.Floating)) return null;
         var scalar = memory.Index == null ? new Scalar(null, 0, 0) : ScalarOf(memory.Index, context, pointerSize * 8, 0);
         if (Sum(Scale(scalar, Math.Max(1, memory.Scale)), new Scalar(null, 0, memory.Addend)) is not { } bytes) return null;
         long fieldOffset;
         try { fieldOffset = ((checked(bytes.Offset - 4L * pointerSize) % size) + size) % size; }
         catch (OverflowException) { return null; }
-        if (fieldOffset > size - native.ByteCount || !arrayType.ElementType.IsValueType && fieldOffset != 0
+        if (fieldOffset > size - access.MemoryAccessSize || !valueElement && fieldOffset != 0
+            || lane != null && (lane.Ordered || lane.ByteCount != access.MemoryAccessSize || lane.Offset < 0
+                || fieldOffset < lane.Offset || lane.TransferByteCount <= 0
+                || lane.Offset > lane.TransferByteCount - lane.ByteCount
+                || fieldOffset - lane.Offset > size - lane.TransferByteCount)
             || Sum(bytes, new Scalar(null, 0, -fieldOffset)) is not { } elementBytes
             || !CheckedIndex(access, new Address(array, elementBytes), size, pointerSize, context, out var index)) return null;
         return index is Immediate constant
@@ -207,7 +219,14 @@ internal static class ArrayElementAddressRecovery
                     && ScalarOf(candidate, context, pointerSize * 8, 0) is { } checkedScalar
                     && Scale(checkedScalar, size) is { } checkedBytes
                     && Sum(checkedBytes, new(null, 0, 4L * pointerSize)) is { } expectedBytes
-                    && expectedBytes == address.Bytes;
+                    && (expectedBytes == address.Bytes
+                        || compare.IntegerComparisonWidth == 32
+                            && expectedBytes.Scale == address.Bytes.Scale && expectedBytes.Offset == address.Bytes.Offset
+                            && expectedBytes.Root is { } checkedRoot && address.Bytes.Root is { } requestedRoot
+                            && WordType(checkedRoot.Type)
+                            && CheckedElementStore(producer, address.Array!, requestedRoot, context)
+                            && IndexRoot(checkedRoot, true, context) is { } wordRoot
+                            && ReferenceEquals(wordRoot, IndexRoot(requestedRoot, true, context)));
                 if (!dynamicProof)
                 {
                     var displacement = address.Bytes.Offset - 4L * pointerSize;
@@ -244,27 +263,35 @@ internal static class ArrayElementAddressRecovery
     {
         if (!Stable(index, context) || !Stable(array, context)) return false;
         var home = context.HomeBlock[store]; var dominators = context.BlockDominators;
+        HashSet<(Block Guard, Block Success)>? checkedEdges = null;
         foreach (var guard in context.Cfg.Blocks)
         {
             if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not
                 { OpCode: OpCode.ConditionalJump, Operands: [Block taken, var condition] }) continue;
             foreach (var success in guard.Successors)
             {
-                if (ReferenceEquals(success, guard) || success.Predecessors.Count != 1 || success.Predecessors[0] != guard
-                    || !dominators.Dominates(success, home)
+                if (ReferenceEquals(success, guard)
                     || !Comparison(condition, ReferenceEquals(success, taken), context, out var comparison, out var checkedIndex, out var length)
-                    || comparison.IntegerComparisonWidth is not (32 or 64) || !context.Dominates(comparison, store)) continue;
+                    || comparison.IntegerComparisonWidth is not (32 or 64)
+                    || !context.Dominates(comparison, guard.Instructions[^1])) continue;
                 var word = comparison.IntegerComparisonWidth == 32;
                 if (word && index.Type?.FullName is not ("System.Int32" or "System.UInt32")
                     && !WordExtension(index) && !NativeWordValue(index, []) && !FullWidthArrayBound()) continue;
-                var checkedRoot = IndexRoot(checkedIndex, word);
-                var requestedRoot = IndexRoot(index, word);
+                var checkedRoot = IndexRoot(checkedIndex, word, context);
+                var requestedRoot = IndexRoot(index, word, context);
                 if (checkedRoot == null || !ReferenceEquals(checkedRoot, requestedRoot)) continue;
                 var grounded = false;
-                if (ArrayLengthValue(length, array, context.Method.AppContext.Binary.PointerSizeBytes, context, [], ref grounded) && grounded) return true;
+                if (!ArrayLengthValue(length, array, context.Method.AppContext.Binary.PointerSizeBytes, context, [], ref grounded) || !grounded) continue;
+                if (success.Predecessors.Count == 1 && success.Predecessors[0] == guard
+                    && dominators.Dominates(success, home) && context.Dominates(comparison, store)) return true;
+                // At a join, no single successful check need dominate the access.
+                // Initially accept only pointer-width checks for this path proof;
+                // word checks still require the existing dominating width proof.
+                if (!word) (checkedEdges ??= []).Add((guard, success));
             }
         }
-        return false;
+        return checkedEdges != null && CheckedArrayIncomingPaths.Prove(context, home, checkedEdges,
+            [array, index, IndexRoot(index, false, context)!]);
 
         // A prior X-register check against any managed array's length proves this same
         // SSA index fits in a word. A subsequent W check must still prove the exact
@@ -281,7 +308,7 @@ internal static class ArrayElementAddressRecovery
                         || !dominators.Dominates(success, home)
                         || !Comparison(condition, ReferenceEquals(success, taken), context, out var comparison, out var checkedIndex, out var length)
                         || comparison.IntegerComparisonWidth != 64 || !context.Dominates(comparison, store)
-                        || IndexRoot(checkedIndex, false) is not { } root || !ReferenceEquals(root, IndexRoot(index, false))) continue;
+                        || IndexRoot(checkedIndex, false, context) is not { } root || !ReferenceEquals(root, IndexRoot(index, false, context))) continue;
                     foreach (var candidate in LengthArrays(length, []))
                     {
                         var grounded = false;
@@ -302,24 +329,6 @@ internal static class ArrayElementAddressRecovery
             if (definition.OpCode is not (OpCode.Move or OpCode.Convert or OpCode.And or OpCode.Phi)) yield break;
             foreach (var operand in definition.Operands.Skip(1))
                 foreach (var candidate in LengthArrays(operand, seen)) yield return candidate;
-        }
-
-        LocalVariable? IndexRoot(IOperand value, bool lowWord)
-        {
-            var seen = new HashSet<LocalVariable>();
-            while (value is LocalVariable local && Stable(local, context) && seen.Add(local))
-            {
-                var definition = Definition(local, context);
-                if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }) { value = copied; continue; }
-                if (lowWord && definition is { OpCode: OpCode.Convert, Operands: [_, TypeAnalysisContext { FullName: "System.Int32" or "System.UInt32" }, LocalVariable input, ..] }
-                    && IntegralSourceContract(definition)
-                    && input.Type?.FullName is null or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr") { value = input; continue; }
-                if (lowWord && definition is { OpCode: OpCode.Convert, Operands: [_, TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" }, LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" } extended, ..] }
-                    && IntegralSourceContract(definition))
-                { value = extended; continue; }
-                return local;
-            }
-            return null;
         }
 
         bool WordExtension(LocalVariable index)
@@ -360,6 +369,25 @@ internal static class ArrayElementAddressRecovery
 
     // Extra type evidence must not turn a floating conversion into an identity
     // on the low word. Only integral source contracts support this bounds proof.
+    private static LocalVariable? IndexRoot(IOperand value, bool lowWord, MatchContext context)
+    {
+        var seen = new HashSet<LocalVariable>();
+        while (value is LocalVariable local && Stable(local, context) && seen.Add(local))
+        {
+            var definition = Definition(local, context);
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }) { value = copied; continue; }
+            if (lowWord && definition is { OpCode: OpCode.Convert, Operands: [_, TypeAnalysisContext { FullName: "System.Int32" or "System.UInt32" }, LocalVariable input, ..] }
+                && IntegralSourceContract(definition)
+                && input.Type?.FullName is null or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr") { value = input; continue; }
+            if (lowWord && definition is { OpCode: OpCode.Convert, Operands: [_, TypeAnalysisContext { FullName: "System.Int64" or "System.UInt64" }, LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" } extended, ..] }
+                && IntegralSourceContract(definition))
+            { value = extended; continue; }
+            return local;
+        }
+        return null;
+    }
+
+
     private static bool IntegralSourceContract(Instruction conversion) => conversion.Operands.Count == 3
         || conversion.Operands is [_, _, _, TypeAnalysisContext { FullName: "System.Int32" or "System.UInt32"
             or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr" }];
@@ -538,6 +566,15 @@ internal static class ArrayElementAddressRecovery
         var definition = Definition(local, context);
         if (definition is { OpCode: OpCode.Move, Operands: [_, var source] })
             return WholeCopy(definition, width) ? ScalarOf(source, context, width, depth + 1) : null;
+        // An identical word conversion is a snapshot of the same mathematical
+        // index. Keep the snapshot instruction; normalize only this proof's root.
+        // A wide-to-word conversion, or a signedness change, is not an identity.
+        if (definition is { OpCode: OpCode.Convert, Operands: [_, TypeAnalysisContext target, LocalVariable same, ..] }
+            && target.FullName is "System.Int32" or "System.UInt32"
+            && same.Type?.FullName == target.FullName
+            && (definition.Operands.Count == 3 || definition.Operands is [_, _, _, TypeAnalysisContext contract]
+                && contract.FullName == target.FullName))
+            return ScalarOf(same, context, width, depth + 1);
         if (definition is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, var a, var b] } && definition.IntegerArithmeticWidth == width
             && ScalarOf(a, context, width, depth + 1) is { } lhs && ScalarOf(b, context, width, depth + 1) is { } rhs)
             return Sum(lhs, definition.OpCode == OpCode.Subtract ? Scale(rhs, -1) : rhs);

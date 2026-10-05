@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Analysis.DataFlow;
 using Cpp2IL.Core.Analysis.Inference;
 using Cpp2IL.Core.Analysis.Patterns;
 using Cpp2IL.Core.ISIL;
@@ -11,20 +12,25 @@ namespace Cpp2IL.Core.Analysis;
 /// <summary>Expand a verified MethodInfo invoker into its managed signature and explicit result storage.</summary>
 internal static class RuntimeInvokerRecovery
 {
+    private sealed record Plan(Instruction NativeCall, RuntimeMethodInfoAnalysisContext Info, List<IOperand> Arguments,
+        LocalVariable? Storage, DynamicRuntimeBufferProbe.Result? Dynamic, FixedFrameOutputProbe.Result? Fixed);
+
     internal static bool Run(MethodAnalysisContext method)
     {
         var layout = RuntimeLayoutContract.Get(method.AppContext);
         if (method.AppContext.Binary.PointerSizeBytes != 8 || !method.AppContext.Binary.IsLittleEndian
             || layout?.InvokerAbi != RuntimeLayoutContract.MethodInvokerAbi.OutputBuffer
             || !layout.Offsets.TryGetValue("MethodInfo.invoker_method", out var invokerOffset)) return false;
-        MatchContext? context = null;
-        var changed = false;
-        foreach (var call in method.ControlFlowGraph!.Instructions.ToArray())
+        var nativeCalls = method.ControlFlowGraph!.Instructions.Where(i => i.OpCode == OpCode.IndirectCall).ToArray();
+        if (nativeCalls.Length == 0) return false;
+        var context = new MatchContext(method);
+        var invokers = new Dictionary<Instruction, RuntimeMethodInfoAnalysisContext>();
+        var outputs = new Dictionary<Instruction, FixedFrameOutputProbe.Output>();
+        foreach (var call in nativeCalls)
         {
-            if (call.OpCode != OpCode.IndirectCall || call.CallArgumentLayout != CallArgumentLayout.NativeRegisters
+            if (call.CallArgumentLayout != CallArgumentLayout.NativeRegisters
                 || call.Operands.Count < 7 || call.ImplicitDefinition != null || call.AggregateStoreSize != 0
                 || call.AggregateFrameDefinitions is { Count: > 0 }) continue;
-            context ??= new MatchContext(method);
             var info = MethodInfo(call.Operands[3], call, context);
             if (info == null || info.RepresentedMethod is ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true }
                 || !MethodPointer(call.Operands[0], call, invokerOffset, info, context)
@@ -34,7 +40,6 @@ internal static class RuntimeInvokerRecovery
                 || target.DeclaringType?.IsValueType == true) continue;
             // The native invoker returns void. Do not reinterpret a used X0 clobber as its managed result.
             if (call.Destination is not LocalVariable nativeResult || context.DistinctReaders(nativeResult).Count != 0) continue;
-            var arguments = new List<IOperand>();
             if (!target.IsStatic)
             {
                 var receiver = call.Operands[4];
@@ -43,20 +48,54 @@ internal static class RuntimeInvokerRecovery
                     || !ReferenceTypeConstraints.Assignable(type, target.DeclaringType!)) continue;
                 if (info.RequiresVirtualDispatch && (info.VirtualDispatchReceiver == null
                     || !context.SameValue(receiver, call, info.VirtualDispatchReceiver, call))) continue;
-                arguments.Add(receiver);
             }
+            invokers.Add(call, info);
+            if (!target.IsVoid && FixedFrameOutputProbe.Describe(call.Operands[6], target, call, context) is { } output)
+                outputs.Add(call, output);
+        }
+        // Prove all observations against one unchanged snapshot. A second verified native
+        // invoker can overwrite the same physical slot even if its arguments still need work.
+        // Its write identity is separate, and is not an alias for the first managed result.
+        FrameMemoryFlow? frameMemory = null;
+        var plans = new List<Plan>();
+        foreach (var (call, info) in invokers)
+        {
+            var target = info.RepresentedMethod;
+            var arguments = new List<IOperand>();
+            if (!target.IsStatic) arguments.Add(call.Operands[4]);
             var parameterValues = Arguments(call.Operands[5], target, call, context);
             if (parameterValues == null) continue;
             arguments.AddRange(parameterValues);
             LocalVariable? storage = null;
             DynamicRuntimeBufferProbe.Result? dynamic = null;
+            FixedFrameOutputProbe.Result? fixedFrame = null;
             if (!target.IsVoid)
             {
                 storage = ManagedStorage(call.Operands[6], call, target.ReturnType, context);
-                if (storage == null && (dynamic = DynamicRuntimeBufferProbe.Probe(call.Operands[6], target.ReturnType, call, context)) == null) continue;
+                if (storage == null)
+                {
+                    if (outputs.TryGetValue(call, out var output))
+                    {
+                        frameMemory ??= new FrameMemoryFlow(context, normalReturnWrite: instruction =>
+                            outputs.TryGetValue(instruction, out var write) ? (write.Start, write.Width) : null);
+                        fixedFrame = FixedFrameOutputProbe.Probe(call, output, context, outputs, frameMemory);
+                    }
+                    else dynamic = DynamicRuntimeBufferProbe.Probe(call.Operands[6], target.ReturnType, call, context);
+                    if (fixedFrame == null && dynamic == null) continue;
+                }
             }
-            else if (Resolve(call.Operands[6], call, context) is not Immediate { Value: 0 }) continue;
-
+            // Standard IL2CPP OutputBuffer invokers for void targets never read or write
+            // returnAddress (Unity 2022.3 generated RuntimeInvoker_*Void, including fully
+            // shared generic invokers). X4 may therefore contain an unrelated residual value.
+            // This relies on the verified ABI, same-MethodInfo pointer pair, complete target,
+            // receiver/arguments and unused native X0 above; it is not a general native-call rule.
+            // Void calls acquire neither managed result storage nor an output-memory write.
+            plans.Add(new(call, info, arguments, storage, dynamic, fixedFrame));
+        }
+        foreach (var plan in plans)
+        {
+            var (call, info, arguments, storage, dynamic, fixedFrame) = plan;
+            var target = info.RepresentedMethod;
             var block = context.HomeBlock[call];
             var result = target.IsVoid ? null : new LocalVariable("invokerResult", new Register(null, "INVOKER_RESULT_" + method.Locals.Count), target.ReturnType);
             if (result != null) method.Locals.Add(result);
@@ -76,13 +115,38 @@ internal static class RuntimeInvokerRecovery
                     copy.OpCode = OpCode.WriteLocal;
                     copy.SetOperands(destination, result!);
                 }
+            if (fixedFrame != null)
+                foreach (var read in fixedFrame.Reads)
+                {
+                    var destination = (LocalVariable)read.Destination!;
+                    var integer = target.ReturnType.IsValueType && read.NativeMemoryAccess is { Floating: false };
+                    var width = read.NativeMemoryAccess!.RegisterWidth;
+                    // Retire the native load only after the full probe succeeds. Changing Move's
+                    // operands alone would retain native width/bitcast evidence on a typed value.
+                    read.OpCode = OpCode.Nop;
+                    if (integer)
+                    {
+                        // LDR W always clears X's upper word, including when the managed return
+                        // type is Int32. Keep that bit projection explicit for later wide consumers.
+                        var bits = width == 32 ? method.AppContext.SystemTypes.SystemUInt32Type : method.AppContext.SystemTypes.SystemUInt64Type;
+                        read.OpCode = OpCode.Convert;
+                        read.SetOperands(destination, bits, result!, target.ReturnType);
+                        destination.Type = bits;
+                    }
+                    else
+                    {
+                        read.OpCode = OpCode.Move;
+                        read.SetOperands(destination, result!);
+                        destination.Type = target.ReturnType;
+                    }
+                }
             // Keep old call-result captures attached to the retired *native void call*. They must
             // never be reinterpreted as FP/HFA return lanes of the new managed call.
             call.OpCode = OpCode.Nop; call.SetOperands();
-            call.EvidenceArchive?.RecordRecognition("RuntimeInvoker", dynamic == null ? [call] : [call, dynamic.Allocation, .. dynamic.Copies], managedCall, context.Cfg);
-            changed = true; context = null;
+            call.EvidenceArchive?.RecordRecognition("RuntimeInvoker", fixedFrame != null ? [call, .. fixedFrame.Reads]
+                : dynamic == null ? [call] : [call, dynamic.Allocation, .. dynamic.Copies], managedCall, context.Cfg);
         }
-        return changed;
+        return plans.Count != 0;
     }
 
     private static List<IOperand>? Arguments(IOperand array, MethodAnalysisContext target, Instruction call, MatchContext context)
@@ -105,10 +169,19 @@ internal static class RuntimeInvokerRecovery
                     || addressed.Type == null || !ReferenceTypeConstraints.Same(addressed.Type, byref.ElementType)) return null;
                 values.Add(address); continue;
             }
-            // Open T has a runtime-dependent representation. Its name alone does not establish
-            // whether args[i] holds the value's address or a direct object reference.
-            if (expected is GenericParameterTypeAnalysisContext || expected.HasAnyGenericParameters()
-                || expected is PointerTypeAnalysisContext) return null;
+            // Bare T has a runtime-dependent representation. Wrapper<T> and T[], however,
+            // still have one reference slot. Their generic arguments remain type identities;
+            // knowing the representation must not let the consumer invent the value's type.
+            if (expected is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext) return null;
+            if (expected.HasAnyGenericParameters())
+            {
+                if (!KnownOpenReference(expected)
+                    || observed.NativeMemoryLane != null
+                    || observed.NativeMemoryAccess is { Signed: true } or { Floating: true }
+                    || !context.SameValue(value, observed, value, call)
+                    || !OpenReferenceValue(value, observed, expected, context, [], 0)) return null;
+                values.Add(value); continue;
+            }
             if (!expected.IsValueType)
             {
                 if (!context.SameValue(value, observed, value, call)
@@ -128,6 +201,58 @@ internal static class RuntimeInvokerRecovery
         }
         return values;
     }
+
+    private static bool KnownOpenReference(TypeAnalysisContext type) => type is
+        GenericInstanceTypeAnalysisContext { IsValueType: false } or SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext;
+
+    // Only independent producer contracts establish this new open-reference argument path.
+    // Do not stamp expected onto a local, accept a raw frame load just because its destination
+    // was consumer-typed, or conflate equally named generic parameters belonging to different owners.
+    private static bool OpenReferenceValue(IOperand value, Instruction at, TypeAnalysisContext expected,
+        MatchContext context, HashSet<LocalVariable> seen, int depth)
+    {
+        if (value is Immediate { Value: 0 }) return true;
+        if (depth >= 32 || value is not LocalVariable local || !seen.Add(local)
+            || FrameSlots.OffsetOf(local) != null || context.MultiplyDefined.Contains(local)
+            || local.ReferenceTypeResolution is { HasConflict: true } or { PendingSource: true }
+            || !ReferenceTypeConstraints.IsReference(context.TypeOf(local))
+            || !ReferenceTypeConstraints.Assignable(context.TypeOf(local), expected)) return false;
+        if (!context.Definitions.TryGetValue(local, out var definition))
+        {
+            if (!context.Method.ParameterLocals.Contains(local)) return false;
+            var declared = local.IsThis ? context.Method.DeclaringType
+                : local.ParameterIndex >= 0 && local.ParameterIndex < context.Method.Parameters.Count
+                    ? context.Method.Parameters[local.ParameterIndex].ParameterType : null;
+            return ReferenceTypeConstraints.IsReference(declared) && ReferenceTypeConstraints.Assignable(declared, expected);
+        }
+        if (!context.Dominates(definition, at) || definition.ImplicitDefinition != null
+            || definition.AggregateStoreSize != 0 || definition.AggregateFrameDefinitions is { Count: > 0 }
+            || definition.NativeSimdOperation != null) return false;
+        if (PlainPointerMove(definition) && definition.Operands[1] is LocalVariable or Immediate)
+            return OpenReferenceValue(definition.Operands[1], definition, expected, context, seen, depth + 1);
+        if (definition is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext producer, ..] }
+            && definition.HasSignatureArguments && !producer.IsVoid
+            && producer.DeclaringType?.FullName != IlGenerator.HelpersFullName)
+        {
+            var returned = CallSiteSignature.Read(definition)?.ResultType;
+            return ReferenceTypeConstraints.IsReference(returned) && ReferenceTypeConstraints.Assignable(returned, expected);
+        }
+        if (definition.OpCode != OpCode.Move || !FullReferenceTransfer(definition)) return false;
+        var produced = definition.Operands[1] switch
+        {
+            FieldReference field => field.Field.FieldType,
+            ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
+            _ => null
+        };
+        return ReferenceTypeConstraints.IsReference(produced) && ReferenceTypeConstraints.Assignable(produced, expected);
+    }
+
+    private static bool FullReferenceTransfer(Instruction instruction) => instruction is
+    { Operands.Count: 2, IntegerMoveWidth: 0 or 64, FloatingMoveWidth: 0, SimdMoveWidth: 0,
+        IntegerToFloatBitMoveWidth: 0, NativeMemoryLane: null }
+        && (instruction.MemoryAccessSize == 0 && instruction.NativeMemoryAccess == null
+            || instruction.MemoryAccessSize == 8 && instruction.NativeMemoryAccess is
+                { ByteCount: 8, RegisterWidth: 64, Signed: false, Floating: false, Ordered: false });
 
     private static bool FitsSmallScalar(long value, TypeAnalysisContext type)
         => (type.IsEnumType ? type.EnumUnderlyingType : type)?.FullName switch

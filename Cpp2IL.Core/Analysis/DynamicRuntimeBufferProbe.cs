@@ -14,7 +14,7 @@ internal static class DynamicRuntimeBufferProbe
     internal sealed record Result(LocalVariable Pointer, Instruction Allocation, IReadOnlyList<Instruction> Copies);
 
     internal static Result? Probe(IOperand pointer, TypeAnalysisContext type, Instruction producer, MatchContext context,
-        int producerResultOperand = 6, int producerOperandEnd = 7)
+        int producerResultOperand = 6, int producerOperandEnd = 7, bool allowFieldDestination = false)
     {
         pointer = RuntimeInvokerRecovery.Resolve(pointer, producer, context);
         if (pointer is not LocalVariable local || context.MultiplyDefined.Contains(local)
@@ -59,7 +59,9 @@ internal static class DynamicRuntimeBufferProbe
                 || !ReferenceEquals(RuntimeInvokerRecovery.Resolve(use.Operands[first + 1], use, context), local)
                 || RuntimeSizedCopyRecovery.ResolveSize(use.Operands[first + 2], use, context) is not { } size
                 || !ReferenceTypeConstraints.Same(type, size.Type)
-                || RuntimeInvokerRecovery.ManagedStorage(use.Operands[first], use, type, context) == null
+                || (allowFieldDestination
+                    ? RuntimeSizedCopyRecovery.FieldOrLocal(use.Operands[first], use, context, type)
+                    : RuntimeInvokerRecovery.ManagedStorage(use.Operands[first], use, type, context)) == null
                 || use.Destination is LocalVariable returned && context.DistinctReaders(returned).Count != 0
                 || context.Cfg.Instructions.Any(i => i.OpCode == OpCode.ReadCallResult && i.Operands.Contains(use))
                 || !context.MemoryUnchangedAfter(producer, use)) return null;

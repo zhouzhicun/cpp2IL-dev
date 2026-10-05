@@ -10,7 +10,8 @@ namespace Cpp2IL.Core.Analysis;
 /// <summary>Match a proven constructor's entire initialization sequence at an allocation site.</summary>
 internal static class InlinedConstructorRecovery
 {
-    internal sealed record Match(MethodAnalysisContext Constructor, IOperand[] Arguments, Instruction[] Stores);
+    internal sealed record Match(MethodAnalysisContext Constructor, IOperand[] Arguments, Instruction[] Stores,
+        Instruction[] Calls);
     internal static Match? Find(MethodAnalysisContext caller, TypeAnalysisContext allocated, Instruction call,
         Func<MethodAnalysisContext, ConstructorInitializationSummary?>? summaries = null)
     {
@@ -28,12 +29,14 @@ internal static class InlinedConstructorRecovery
                 || call.Operands.Count > 3 + summary.BaseArguments.Length) continue;
             var beforeCount = summary.Stores.TakeWhile(s => s.BeforeBase).Count();
             if (summary.Stores.Skip(beforeCount).Any(s => s.BeforeBase)
-                || preceding.Length < beforeCount || following.Length < summary.Stores.Length - beforeCount) continue;
+                || preceding.Length < beforeCount
+                || following.Length < summary.Stores.Length - beforeCount + summary.PostInitializationCalls.Length) continue;
             var writes = preceding.TakeLast(beforeCount).Concat(following.Take(summary.Stores.Length - beforeCount)).ToArray();
             if (call.Operands.Count == summary.BaseArguments.Length + 3 && call.Operands[^1] is not Immediate { Value: 0 }) continue;
             var arguments = new IOperand?[constructor.Parameters.Count];
             bool Bind(ConstructorInitializationSummary.Value source, IOperand actual)
             {
+                if (source is { Parameter: -1, ThisOffset: 0, Width: 64 }) return ReferenceEquals(actual, receiver);
                 if (source.Parameter == -2) return Equal(source.Constant!, actual);
                 if (source.Parameter < 0 || source.Parameter >= arguments.Length) return false;
                 var expected = constructor.Parameters[source.Parameter].ParameterType;
@@ -108,8 +111,19 @@ internal static class InlinedConstructorRecovery
                 }
                 if (!Bind(expected.Value, value)) { valid = false; break; }
             }
+            var calls = following.Skip(summary.Stores.Length - beforeCount).Take(summary.PostInitializationCalls.Length).ToArray();
+            for (var n = 0; valid && n < calls.Length; n++)
+            {
+                var expected = summary.PostInitializationCalls[n];
+                if (calls[n] is not { OpCode: OpCode.CallVoid, Operands: [MethodAnalysisContext target, ..] } actual
+                    || !ConstructorInitializationSummary.SameMethod(target, expected.Method)
+                    || actual.Operands.Count < expected.Arguments.Length + 1
+                    || actual.Operands.Count > expected.Arguments.Length + 2
+                    || actual.Operands.Count == expected.Arguments.Length + 2 && actual.Operands[^1] is not Immediate { Value: 0 }
+                    || expected.Arguments.Where((v, p) => !Bind(v, actual.Operands[p + 1])).Any()) valid = false;
+            }
             if (!valid || arguments.Any(a => a == null)) continue;
-            matches.Add(new(constructor, arguments.Select(a => a!).ToArray(), writes));
+            matches.Add(new(constructor, arguments.Select(a => a!).ToArray(), writes, calls));
         }
         // An ambiguous overload is not evidence for a particular managed constructor.
         return matches.Count == 1 ? matches[0] : null;

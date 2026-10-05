@@ -20,13 +20,53 @@ internal sealed class FrameMemoryFlow
     }
     private readonly MatchContext _context;
     private readonly System.Func<MethodAnalysisContext, long?> _receiverOnly;
+    private readonly Dictionary<Instruction, Write>? _normalReturnWrites;
+    private readonly Dictionary<Instruction, Write>? _normalReturnCaptures;
+    private readonly Dictionary<Instruction, int> _positions = new();
     private readonly BlockDataFlow<State> _flow;
     private readonly Dictionary<Instruction, State> _before = new();
+    private readonly Dictionary<Block, (int Position, State State)> _prefixes = new();
 
-    internal FrameMemoryFlow(MatchContext context, System.Func<MethodAnalysisContext, long?>? receiverOnly = null)
+    // The optional summary must come from an independently proved native-void call ABI:
+    // on normal return the call has written every byte of this frame range. It says
+    // nothing about other memory effects or exceptional edges. Callers must not use
+    // it on a graph where the write could flow down an exceptional-return edge.
+    internal FrameMemoryFlow(MatchContext context, System.Func<MethodAnalysisContext, long?>? receiverOnly = null,
+        System.Func<Instruction, (long Start, int Width)?>? normalReturnWrite = null)
     {
         _context = context;
         _receiverOnly = receiverOnly ?? ReceiverOnlyCallSummary.Get;
+        foreach (var block in context.Cfg.Blocks)
+            for (var index = 0; index < block.Instructions.Count; index++)
+                _positions[block.Instructions[index]] = index;
+        // Snapshot summaries once so a callback cannot change transfer semantics while
+        // the fixed point or a later before-instruction query is being evaluated.
+        if (normalReturnWrite != null)
+        {
+            _normalReturnWrites = new();
+            foreach (var instruction in context.Cfg.Instructions)
+                if ((instruction.IsCall || instruction.OpCode == OpCode.IndirectCall)
+                    && instruction.NativeMemoryAccess is not { Ordered: true }
+                    && instruction.NativeMemoryLane is not { Ordered: true }
+                    && normalReturnWrite(instruction) is { Width: > 0 } write
+                    && write.Start <= long.MaxValue - write.Width)
+                    _normalReturnWrites[instruction] = new(write.Start, write.Width, instruction);
+            // Register captures have no memory effect, including the explicit low/high
+            // aliases created by ARM64 lifting. Prove their shape and dominance once;
+            // transfer and before-instruction queries can revisit them many times.
+            _normalReturnCaptures = new();
+            foreach (var instruction in context.Cfg.Instructions)
+            {
+                if (CaptureProducer(instruction) is not { } producer
+                    || !_normalReturnWrites.TryGetValue(producer, out var written)
+                    || !context.HomeBlock.TryGetValue(producer, out var producerBlock)
+                    || !context.HomeBlock.TryGetValue(instruction, out var captureBlock)) continue;
+                if (ReferenceEquals(producerBlock, captureBlock)
+                    ? _positions[producer] < _positions[instruction]
+                    : context.BlockDominators.Dominates(producerBlock, captureBlock))
+                    _normalReturnCaptures.Add(instruction, written);
+            }
+        }
         _flow = new(context.Cfg, new State([]), Merge, Transfer, Same);
     }
 
@@ -36,13 +76,16 @@ internal sealed class FrameMemoryFlow
             || !_flow.Inputs.TryGetValue(block, out var input)) return null;
         if (!_before.TryGetValue(before, out var state))
         {
-            state = input.Copy();
-            foreach (var instruction in block.Instructions)
-            {
-                if (ReferenceEquals(instruction, before)) break;
-                Apply(state, instruction);
-            }
+            if (!_positions.TryGetValue(before, out var position)) return null;
+            var reusable = _prefixes.TryGetValue(block, out var prefix) && prefix.Position <= position;
+            state = (reusable ? prefix.State : input).Copy();
+            for (var index = reusable ? prefix.Position : 0; index < position; index++)
+                Apply(state, block.Instructions[index]);
             _before[before] = state;
+            // Keep the farthest prefix when callers query in reverse order. Each cached
+            // state is a snapshot; later queries always copy it before applying writes.
+            if (!_prefixes.ContainsKey(block) || position > prefix.Position)
+                _prefixes[block] = (position, state);
         }
         return state.Writes.Values.FirstOrDefault(w => w.Start <= start && start + width <= w.Start + w.Width)?.Instruction;
     }
@@ -74,6 +117,23 @@ internal sealed class FrameMemoryFlow
         if (instruction.NativeMemoryAccess is { Ordered: true } || instruction.NativeMemoryLane is { Ordered: true })
         { state.Writes.Clear(); return; }
         if (instruction.OpCode is OpCode.Nop or OpCode.Phi) return;
+        if (_normalReturnWrites != null)
+        {
+            if (_normalReturnWrites.TryGetValue(instruction, out var returnedWrite))
+            {
+                // The output contract does not make the rest of the call pure. Older
+                // facts, including disjoint frame writes, still become unknown.
+                state.Writes.Clear();
+                state.Writes[returnedWrite.Start] = returnedWrite;
+                return;
+            }
+            if (_normalReturnCaptures!.TryGetValue(instruction, out var capturedWrite)
+                && state.Writes.TryGetValue(capturedWrite.Start, out var currentWrite)
+                && ReferenceEquals(currentWrite.Instruction, capturedWrite.Instruction))
+                // These captures observe clobbered native registers, not memory. Keep
+                // them attached to the native-void producer; they are not managed results.
+                return;
+        }
         if (ReceiverRange(instruction) is { } effect)
         {
             foreach (var prior in state.Writes.Values.Where(w => w.Start < effect.Start + effect.Size
@@ -111,6 +171,21 @@ internal sealed class FrameMemoryFlow
         if (instruction.OpCode != OpCode.Move || instruction.NativeMemoryAccess is { } native
             && (native.ByteCount != width || native.RegisterWidth < width * 8)) return;
         state.Writes[offset] = new(offset, width, instruction);
+    }
+
+    private static Instruction? CaptureProducer(Instruction instruction)
+    {
+        if (instruction is not { OpCode: OpCode.ReadCallResult, MemoryAccessSize: 0, AggregateStoreSize: 0,
+                NativeMemoryAccess: null, NativeSimdOperation: null, ImplicitDefinition: null, ResolvedCallName: null,
+                Operands: [LocalVariable captured, Instruction producer, Immediate { Value: >= 0 and <= 3 } lane] }
+            || instruction.AggregateFrameDefinitions is { Count: > 0 } || FrameSlots.OffsetOf(captured) != null) return null;
+        if (instruction.NativeMemoryLane == null) return producer;
+        // CaptureFloatingAliases emits ReadCallResult Vn_L/Vn_H as 8-byte slices of
+        // the same 16-byte register. Other lane provenance can describe a real memory
+        // transfer, so it must not acquire this register-only exemption.
+        return instruction.NativeMemoryLane is { TransferByteCount: 16, ByteCount: 8, Ordered: false } slice
+            && (slice.Offset == 0 && captured.Register.Name == $"V{lane.Value}_L"
+                || slice.Offset == 8 && captured.Register.Name == $"V{lane.Value}_H") ? producer : null;
     }
 
     // An aggregate return/copy is one complete typed write even though it did not originate

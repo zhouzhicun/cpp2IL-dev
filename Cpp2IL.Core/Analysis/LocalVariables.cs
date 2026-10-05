@@ -10,7 +10,8 @@ namespace Cpp2IL.Core.Analysis;
 
 public static class LocalVariables
 {
-    public static int MaxTypePropagationLoopCount = 5000;
+    // Per invocation, including its final unchanged sweep; not the sum of all pipeline invocations.
+    public static int MaxTypePropagationLoopCount = IterationDiagnostics.Limit("CPP2IL_TYPE_FIELD_ROUNDS", 30);
 
     private const long StaticFieldsOffset64 = 0xB8;
     private const long StaticFieldsOffset32 = 0x5C;
@@ -281,17 +282,12 @@ public static class LocalVariables
         // receiver/base of the next step. Reference choices can become more precise as producer evidence arrives;
         // pending sources cannot bind members using a provisional consumer guess.
         var changed = true;
-        var loopCount = 0;
-        var stillChanging = new List<string>();
-
+        using (var iterations = new IterationDiagnostics(method, "type-fields", MaxTypePropagationLoopCount))
         while (changed)
         {
-            if (MaxTypePropagationLoopCount != -1 && ++loopCount > MaxTypePropagationLoopCount)
-                throw new DecompilerException($"Type and field resolution not settling! (looped {MaxTypePropagationLoopCount} times; last passes still changing: {string.Join(",", stillChanging)})");
-
+            iterations.BeginRound();
             changed = false;
-            stillChanging.Clear();
-            bool Step(bool result, string name) { if (result) stillChanging.Add(name); Watch(method, name); return result; }
+            bool Step(bool result, string name) { iterations.Rule(result, name); Watch(method, name); return result; }
             changed |= Step(MetadataResolver.RefineSharedGenericCalls(method), "RefineSharedGenericCalls");
             changed |= Step(Inference.ReferenceTypeConstraints.Run(method), "ReferenceTypeConstraints");
             changed |= Step(RefreshRuntimeClassLoads(method), "RefreshRuntimeClassLoads");
@@ -314,6 +310,7 @@ public static class LocalVariables
             changed |= Step(PropagateFromCallParameters(method), "PropagateFromCallParameters");
             changed |= Step(RgctxResolver.Run(method), "Rgctx");
             changed |= Step(RuntimeTypeSizeRecovery.Run(method), "RuntimeTypeSize");
+            changed |= Step(FullySharedParameterAddressRecovery.Run(method), "FullySharedParameterAddress");
             changed |= Step(RuntimeFieldMetadataRecovery.Run(method), "RuntimeFieldMetadata");
             changed |= Step(RuntimeInvokerRecovery.Run(method), "RuntimeInvoker");
             changed |= Step(RuntimeSizedCopyRecovery.Run(method), "RuntimeSizedCopy");
@@ -335,6 +332,7 @@ public static class LocalVariables
             // fields; later copy propagation may inline the captured value into its uses.
             changed |= Step(NullablePackedFieldRecovery.Run(method), "NullablePackedFieldRecovery");
             changed |= Step(IntegerWordExtractionRecovery.Run(method), "IntegerWordExtractionRecovery");
+            iterations.EndRound(changed);
         }
 
         // The return type is the weakest evidence: a register returned on one path may carry something else on
@@ -342,12 +340,22 @@ public static class LocalVariables
         // types what nothing else did, and the consequences get one more round
         if (PropagateFromReturn(method))
         {
+            using var iterations = new IterationDiagnostics(method, "return-types", ReturnTypeRounds);
             var again = true;
-            for (var round = 0; again && round < 8; round++)
-                again = PropagateTypesOnce(method) | MetadataResolver.ResolveFieldOffsets(method) | MetadataResolver.ResolveVirtualCalls(method);
+            for (var round = 0; again && round < ReturnTypeRounds; round++)
+            {
+                iterations.BeginRound();
+                again = iterations.Rule(PropagateTypesOnce(method), "PropagateTypesOnce")
+                    | iterations.Rule(MetadataResolver.ResolveFieldOffsets(method), "ResolveFieldOffsets")
+                    | iterations.Rule(MetadataResolver.ResolveVirtualCalls(method), "ResolveVirtualCalls");
+                iterations.EndRound(again);
+            }
+            if (again) iterations.AtExistingCap();
         }
 
     }
+
+    private static readonly int ReturnTypeRounds = IterationDiagnostics.Limit("CPP2IL_RETURN_TYPE_ROUNDS", 8);
 
     // Shared by the first call-signature round and subsequent field/layout recovery. A metadata pointer is
     // identified before any consumer can mistake it for a managed receiver; signature locals keep their contract.

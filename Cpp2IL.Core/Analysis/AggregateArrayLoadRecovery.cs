@@ -47,6 +47,7 @@ internal static class AggregateArrayLoadRecovery
         if (pieces.Count == 0) return false;
         var changed = FrameValueArgumentCopyRecovery.Run(method, pieces);
         changed |= AggregateLaneStoreRecovery.Run(method, pieces);
+        changed |= GenericHfaSnapshotRecovery.Run(method, pieces);
         if (!changed) return false;
         // Consumers have now committed their proofs. Materialize at the original read, never at the
         // later call/store: source array contents may have changed in between.

@@ -9,12 +9,13 @@ using Disarm.InternalDisassembly;
 
 namespace Cpp2IL.Core.Utils;
 
-internal enum NativeExceptionOperation { BeginCatch, EndCatch, ResumeUnwind, Terminate, BeginCatchAndTerminate }
+internal enum NativeExceptionOperation { BeginCatch, EndCatch, ResumeUnwind, Terminate, BeginCatchAndTerminate, Throw, Rethrow }
 internal sealed record ExceptionRuntimeProof(ulong Entry, NativeExceptionOperation Operation,
     IReadOnlyList<ulong> EvidenceAddresses)
 {
     internal bool DoesNotReturn => Operation is NativeExceptionOperation.ResumeUnwind
-        or NativeExceptionOperation.Terminate or NativeExceptionOperation.BeginCatchAndTerminate;
+        or NativeExceptionOperation.Terminate or NativeExceptionOperation.BeginCatchAndTerminate
+        or NativeExceptionOperation.Throw or NativeExceptionOperation.Rethrow;
 }
 
 /// <summary>Runtime ABI identities, separate from the semantics of a managed exception handler.</summary>
@@ -26,7 +27,9 @@ internal static class Arm64ExceptionRuntimeProof
     internal static ExceptionRuntimeProof? Find(ApplicationAnalysisContext app, ulong address)
     {
         return Cache.GetValue(app, _ => new()).GetOrAdd(address, at => Describe(at, Read,
-            p => app.Binary.TryGetExportedFunctionName(p, out var name) ? name : Arm64ImportResolver.GetImportName(app, p)));
+            p => app.Binary.TryGetExportedFunctionName(p, out var name) ? name : Arm64ImportResolver.GetImportName(app, p))
+            ?? (Arm64UnwindResumeProof.IsResume(app, at)
+                ? new(at, NativeExceptionOperation.ResumeUnwind, new[] { at }) : null));
 
         // Only complete, validated FDE bodies can establish an unnamed wrapper identity.
         // Imported functions are identified by their relocation, without reading across a PLT entry.
@@ -63,6 +66,17 @@ internal static class Arm64ExceptionRuntimeProof
             if (code.Count == 1 && code[0].Mnemonic == Arm64Mnemonic.B
                 && code[0].MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL)
             { at = code[0].BranchTarget; continue; }
+            // Complete no-return wrapper: save LR, then pass the unchanged exception to
+            // a proven terminal ABI function. Never accept a returning callee here.
+            if (code.Count == 2 && code[0].Mnemonic == Arm64Mnemonic.STR
+                && code[0].Op0Reg == Arm64Register.X30 && code[0].MemBase == Arm64Register.X31
+                && code[0].MemOffset == -16 && code[0].MemIndexMode == Arm64MemoryIndexMode.PreIndex
+                && code[0].MemAddendReg == Arm64Register.INVALID && code[1].Mnemonic == Arm64Mnemonic.BL
+                && Known(name(code[1].BranchTarget)) is NativeExceptionOperation.ResumeUnwind)
+            {
+                evidence.Add(code[1].BranchTarget);
+                return new(entry, NativeExceptionOperation.ResumeUnwind, evidence.AsReadOnly());
+            }
             if (code.Count != 3 || code[0].Mnemonic != Arm64Mnemonic.STR
                 || code[0].Op0Reg != Arm64Register.X30 || code[0].MemBase != Arm64Register.X31
                 || code[0].MemOffset != -16 || code[0].MemIndexMode != Arm64MemoryIndexMode.PreIndex
@@ -78,12 +92,14 @@ internal static class Arm64ExceptionRuntimeProof
         return null;
     }
 
-    private static NativeExceptionOperation? Known(string? name) => name switch
+    internal static NativeExceptionOperation? Known(string? name) => name switch
     {
         "__cxa_begin_catch" => NativeExceptionOperation.BeginCatch,
         "__cxa_end_catch" => NativeExceptionOperation.EndCatch,
         "_Unwind_Resume" => NativeExceptionOperation.ResumeUnwind,
         "_ZSt9terminatev" => NativeExceptionOperation.Terminate,
+        "__cxa_throw" or "il2cpp_raise_exception" => NativeExceptionOperation.Throw,
+        "__cxa_rethrow" => NativeExceptionOperation.Rethrow,
         _ => null
     };
 }

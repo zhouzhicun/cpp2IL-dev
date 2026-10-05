@@ -192,20 +192,29 @@ public partial class IntegerPairArgumentRecoveryTests
         finally { metadata.Bitfield = saved; }
     }
 
-    [TestCase(OpCode.Add, false, true)]
-    [TestCase(OpCode.Add, true, true)]
-    [TestCase(OpCode.Subtract, false, true)]
-    [TestCase(OpCode.Subtract, true, false)]
-    [TestCase(OpCode.Multiply, false, false)]
-    public void PointerOffsetIsANativeAddressOnlyForAddressArithmetic(OpCode op, bool swapped, bool expected)
+    [TestCase(OpCode.Add, false, false, true)]
+    [TestCase(OpCode.Add, true, false, true)]
+    [TestCase(OpCode.Subtract, false, false, true)]
+    [TestCase(OpCode.Subtract, true, false, false)]
+    [TestCase(OpCode.Multiply, false, false, false)]
+    [TestCase(OpCode.Add, false, true, false)]
+    [TestCase(OpCode.Add, true, true, false)]
+    [TestCase(OpCode.Subtract, false, true, false)]
+    [TestCase(OpCode.Subtract, true, true, false)]
+    [TestCase(OpCode.Multiply, false, true, false)]
+    public void PointerOffsetIsANativeAddressOnlyForAddressArithmetic(OpCode op, bool swapped, bool managed, bool expected)
     {
         var owner = new InjectedTypeAnalysisContext(_app.Assemblies.First(), "Tests", "PointerOwner", _app.SystemTypes.SystemObjectType, TypeAttributes.Public);
         var caller = owner.InjectMethodContext("Caller", _app.SystemTypes.SystemVoidType, MethodAttributes.Static);
-        var pointer = new LocalVariable("pointer", new Register(null, "X1"), new ByRefTypeAnalysisContext(_app.SystemTypes.SystemInt64Type));
+        TypeAnalysisContext sourceType = managed ? new ByRefTypeAnalysisContext(_app.SystemTypes.SystemInt64Type)
+            : new PointerTypeAnalysisContext(_app.SystemTypes.SystemInt64Type);
+        var pointer = new LocalVariable("pointer", new Register(null, "X1"), sourceType);
         var result = new LocalVariable("result", new Register(null, "X2"));
         var instruction = new Instruction(0, op, result, swapped ? new Immediate(3) : pointer, swapped ? pointer : new Immediate(3));
         Assert.That(PointerArithmeticInferrer.Infer(instruction, caller), Is.EqualTo(expected));
         if (expected) Assert.That(result.Type, Is.SameAs(_app.SystemTypes.SystemIntPtrType), "the offset is bytes, not elements");
+        else Assert.That(result.Type, Is.Null, "a managed address must not lose GC tracking through inferred native-int typing");
+        Assert.That(pointer.Type, Is.SameAs(sourceType));
         Assert.That(PointerArithmeticInferrer.Infer(new Instruction(1, OpCode.Subtract,
             new LocalVariable("difference", new Register(null, "X3")), pointer, pointer), caller), Is.False);
     }

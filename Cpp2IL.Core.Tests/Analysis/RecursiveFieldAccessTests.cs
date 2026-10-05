@@ -5,7 +5,9 @@ using System.Reflection;
 using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model;
 using Cpp2IL.Core.Model.Contexts;
+using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.Tests.Analysis;
 
@@ -20,6 +22,54 @@ public class RecursiveFieldAccessTests
             TypeAttributes.Public | TypeAttributes.SequentialLayout);
         for (var i = 0; i < members.Length; i++) owner.InjectFieldContext("Member" + i, members[i], FieldAttributes.Public);
         return new GenericInstanceTypeAnalysisContext(owner, []);
+    }
+
+    [TestCase(4, false, false)] [TestCase(4, true, false)]
+    [TestCase(8, false, true)] [TestCase(8, true, true)]
+    [TestCase(16, false, false)] [TestCase(16, true, false)]
+    public void ReferenceFieldRequiresACompletePointerTransfer(int width, bool write, bool expected)
+    {
+        var type = Record(false, _app.SystemTypes.SystemObjectType);
+        var method = ((InjectedTypeAnalysisContext)type.GenericType).InjectMethodContext("Transfer", _app.SystemTypes.SystemVoidType, MethodAttributes.Static);
+        var owner = new LocalVariable("owner", new Register(null, "OWNER"), type);
+        var value = new LocalVariable("value", new Register(null, "VALUE"), _app.SystemTypes.SystemObjectType);
+        var memory = new MemoryOperand(owner, null, 16, 0);
+        var access = new Instruction(0, OpCode.Move, write ? memory : value, write ? value : memory)
+            { MemoryAccessSize = width, NativeMemoryAccess = new(width, width == 4 ? 32 : 64, false, false, false) };
+        method.ControlFlowGraph = new([access, new(1, OpCode.Return)]); method.Locals = [owner, value]; method.AnalysisWarnings = [];
+        Assert.That(MetadataResolver.ResolveFieldOffsets(method), Is.EqualTo(expected));
+        Assert.That(access.Operands[write ? 0 : 1], expected ? Is.TypeOf<FieldReference>() : Is.TypeOf<MemoryOperand>());
+    }
+
+    [Test]
+    public void OpenGenericFieldTransferUsesTheProvenReferenceConstraint(
+        [Values("class", "base_class", "unconstrained")] string constraint,
+        [Values(4, 8, 16)] int width, [Values(false, true)] bool write)
+    {
+        var definition = new InjectedTypeAnalysisContext(_app.Assemblies.First(), "Independent",
+            "ReferenceHolder" + Guid.NewGuid().ToString("N"), _app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var parameter = new GenericParameterTypeAnalysisContext("T", 0, Il2CppTypeEnum.IL2CPP_TYPE_VAR,
+            constraint == "class" ? GenericParameterAttributes.ReferenceTypeConstraint : GenericParameterAttributes.None, definition);
+        if (constraint == "base_class") parameter.ConstraintTypes.Add(Record(false, _app.SystemTypes.SystemInt32Type));
+        definition.GenericParameters.Add(parameter);
+        definition.InjectFieldContext("Value", parameter, FieldAttributes.Public);
+        var type = new GenericInstanceTypeAnalysisContext(definition, [parameter]);
+        var layout = TypeMemoryLayoutIndex.GetOrCreate(_app).GetLayout(type).InstanceFields.Single();
+        Assert.That(layout.Size, constraint == "unconstrained" ? Is.Null : Is.EqualTo(8));
+        var method = definition.InjectMethodContext("Transfer", _app.SystemTypes.SystemVoidType, MethodAttributes.Static);
+        var owner = new LocalVariable("owner", new Register(null, "OWNER"), type);
+        var value = new LocalVariable("value", new Register(null, "VALUE"), parameter);
+        var access = new Instruction(0, OpCode.Move,
+            write ? new MemoryOperand(owner, null, 16, 0) : value,
+            write ? value : new MemoryOperand(owner, null, 16, 0))
+            { MemoryAccessSize = width, NativeMemoryAccess = new(width, width == 4 ? 32 : 64, false, false, false) };
+        method.ControlFlowGraph = new([access, new(1, OpCode.Return)]);
+        method.Locals = [owner, value]; method.AnalysisWarnings = [];
+        var expected = constraint != "unconstrained" && width == 8;
+        Assert.That(MetadataResolver.ResolveFieldOffsets(method), Is.EqualTo(expected));
+        var resolved = access.Operands[write ? 0 : 1];
+        Assert.That(resolved, expected ? Is.TypeOf<FieldReference>() : Is.TypeOf<MemoryOperand>());
+        if (resolved is FieldReference field) Assert.That(field.Field.FieldType, Is.SameAs(parameter));
     }
 
     [TestCase(1, false, false)] [TestCase(2, false, false)] [TestCase(4, false, false)] [TestCase(6, false, false)]

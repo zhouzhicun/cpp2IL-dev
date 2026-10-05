@@ -17,6 +17,9 @@
         <Content Include="../Cpp2IL/RuntimeLayouts/2022.3.62f2-android-arm64-m31.1.json" Link="Fixtures/runtime-layout.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="../Cpp2IL/RuntimeLayouts/2021.3.56f2-android-arm64-m31.json" Link="Fixtures/runtime-layout-2021.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/color32-round.arm64" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/catch-return.arm64.hex" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Analysis/Fixtures/unwind-ndk29.json" Link="Fixtures/unwind-ndk29.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/transparent-finally.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/arm64-integer-oracle.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/arm64-float-oracle.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/arm64-fabd-oracle.json" CopyToOutputDirectory="PreserveNewest" />
@@ -34,8 +37,11 @@
         <Content Include="Fixtures/arm64-sqrt-oracle.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/arm64-move-wide-oracle.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/arm64-scalar-audit.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Analysis/Fixtures/field-region-finally.json" Link="Fixtures/field-region-finally.json" CopyToOutputDirectory="PreserveNewest" />
         <ProjectReference Include="..\Cpp2IL.Core\Cpp2IL.Core.csproj" />
         <ProjectReference Include="../Cpp2IL.PostProcessing/Cpp2IL.PostProcessing.csproj" />
+        <!-- Use the same decompiler already supplied by the post-processing build. -->
+        <Reference Include="ICSharpCode.Decompiler" HintPath="../Cpp2IL.PostProcessing/bin/$(Configuration)/$(TargetFramework)/ICSharpCode.Decompiler.dll" />
         <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
         <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
     </ItemGroup>

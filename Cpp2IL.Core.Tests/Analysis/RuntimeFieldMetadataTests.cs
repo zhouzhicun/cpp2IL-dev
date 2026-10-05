@@ -12,6 +12,62 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public class RuntimeFieldMetadataTests
 {
+    private static uint[] WriteWords() => [0xf81e0ffe,0xa9014ff4,0xaa0203f3,0x2a0303f4,0x97fea2cd,
+        0xaa1303e1,0xaa1403e2,0xa9414ff4,0xf84207fe,0x1462d8a5];
+
+    [TestCase("exact",true)] [TestCase("truncated",false)] [TestCase("unknown-address-helper",false)]
+    [TestCase("wrong-tail",false)] [TestCase("size64",false)] [TestCase("restore",false)]
+    [TestCase("data",false)] [TestCase("stack",false)] [TestCase("extra",false)]
+    public void WriteWrapperMustProveCompleteAbiAndDependencies(string variant,bool expected)
+    {
+        var words=WriteWords();
+        if(variant=="size64")words[3]=0xaa0303f4;
+        if(variant=="restore")words[7]=0xa9414bf4;
+        if(variant=="data")words[5]=0xaa1403e1;
+        if(variant=="stack")words[8]=0xf84107fe;
+        var body=Disassembler.Disassemble(words.SelectMany(BitConverter.GetBytes).ToArray(),0x14E05F8,new(true,true,false)).ToList();
+        if(variant=="truncated")body.RemoveAt(9);
+        if(variant=="extra")body.Add(body[0]);
+        var field=Arm64FieldDataProof.Describe(0x1000,Layout(),_=>Disassembler.Disassemble(Words().SelectMany(BitConverter.GetBytes).ToArray(),0x1000,new(true,true,false)).ToList());
+        var summary=Arm64FieldWriteProof.Describe(0x14E05F8,_=>body,
+            at=>at==0x148913C && variant!="unknown-address-helper" ? field : null,
+            at=>at==0x2D968B0 && variant!="wrong-tail" ? "memcpy" : null);
+        Assert.That(summary!=null,Is.EqualTo(expected));
+        if(expected)
+        {
+            Assert.That(summary!.Kind,Is.EqualTo(NativeHelperKind.InstanceFieldWrite));
+            Assert.That(summary.Prototype.Result,Is.EqualTo(NativeAbiType.Pointer));
+            Assert.That(summary.Dependencies,Is.EqualTo(new ulong[]{0x148913C,0x2D968B0}));
+        }
+    }
+
+    [TestCase("exact",true)] [TestCase("wrong-size",false)] [TestCase("nullable",false)]
+    [TestCase("unknown-helper",false)]
+    public void WriteBindingRequiresWholeFieldSizeAndPreservesTheCopyResult(string variant,bool expected)
+    {
+        var app=TestGameLoader.LoadSimple2019Game();RuntimeLayoutContract.Attach(app,Layout().Offsets);
+        var owner=new InjectedTypeAnalysisContext(app.Assemblies.First(),"Independent","WrittenField",app.SystemTypes.SystemObjectType,TypeAttributes.Public);
+        var field=owner.InjectFieldContext("value",app.SystemTypes.SystemInt32Type,FieldAttributes.Public);
+        var method=owner.InjectMethodContext("Set",app.SystemTypes.SystemVoidType,MethodAttributes.Public);
+        var self=new LocalVariable("this",new Register(null,"X0"),owner){IsThis=variant!="nullable"};
+        var result=new LocalVariable("returned",new Register(null,"X9"));
+        var input=new LocalVariable("input",new Register(null,"X2"),field.FieldType);
+        var call=new Instruction(0,OpCode.Call,new Immediate(0x1234),result,self,
+            new RuntimeFieldInfoAnalysisContext(field,owner.DeclaringAssembly),new AddressOf(input),
+            new RuntimeTypeSize(variant=="wrong-size" ? app.SystemTypes.SystemInt64Type : field.FieldType))
+            { NativeHelperSummary=variant=="unknown-helper" ? null : new(new("field_write",NativeAbiType.Pointer),[],NativeHelperKind.InstanceFieldWrite),Address=0x5000 };
+        method.ParameterLocals=[self];method.Locals=[self,input,result];method.ControlFlowGraph=new([call,new(1,OpCode.Return,result)]);
+        Assert.That(RuntimeFieldMetadataRecovery.Run(method),Is.EqualTo(expected));
+        if(!expected)return;
+        Assert.That(call.NativePrototype?.Name,Is.EqualTo("memcpy"));
+        Assert.That(call.Operands[1],Is.SameAs(result));
+        Assert.That(RuntimeSizedCopyRecovery.Run(method),Is.True);
+        Assert.That(call.Operands[0],Is.TypeOf<FieldReference>());
+        Assert.That(((FieldReference)call.Operands[0]).Field,Is.SameAs(field));
+        Assert.That(call.Address,Is.EqualTo(0x5000));
+        Assert.That(method.ControlFlowGraph.Instructions.Any(i=>i.OpCode==OpCode.Move && i.Operands[0]==result && i.Operands[1] is AddressOf),Is.True);
+    }
+
     private static uint[] Words() => [0xf9400828,0xb9801829,0xb9402908,0x8b090009,0xd100412a,0x7100011f,0x9a8aa120,0xd65f03c0];
     private static RuntimeLayoutContract Layout() => new(new Dictionary<string,int>
     {

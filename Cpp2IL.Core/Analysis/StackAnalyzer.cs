@@ -32,6 +32,19 @@ public class StackAnalyzer
         var graph = method.ControlFlowGraph!;
         graph.RemoveUnreachableBlocks(); // Without this indirect jumps (in try catch i think) cause some weird stuff
 
+        if (Arm64SymbolicStackFlow.Run(method))
+        {
+            // Register writes to SP can restore a saved frame or allocate a runtime-sized area.
+            // Use the normal CFG must-alias pass for known addresses; leave unknown SP values
+            // explicit for SSA, instead of advancing the legacy scalar stack delta past them.
+            ReplaceStackWithRegisters(method);
+            FramePointerDereference.Run(method);
+            RawStackArgumentCapture.Run(method);
+            graph.RemoveNops();
+            graph.RemoveEmptyBlocks();
+            return;
+        }
+
         analyzer._inComingState = new Dictionary<Block, StackState> { { graph.EntryBlock, new StackState() } };
 
         analyzer.TraverseGraph(graph.EntryBlock);

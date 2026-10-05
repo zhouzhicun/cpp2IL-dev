@@ -1,0 +1,245 @@
+{
+  "description": "ARM64 multi-call field-reset finally; FDE and bytes cross-checked with IDA.",
+  "frame": {
+    "RecordAddress": 13174576,
+    "Start": 16139356,
+    "End": 16140732,
+    "Lsda": 5707352,
+    "CallSites": [
+      {
+        "Start": 16139356,
+        "End": 16139824,
+        "LandingPad": 0,
+        "Action": 0,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16139824,
+        "End": 16139848,
+        "LandingPad": 16140592,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16139908,
+        "End": 16139924,
+        "LandingPad": 16140656,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16139936,
+        "End": 16139948,
+        "LandingPad": 16140600,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16139976,
+        "End": 16140004,
+        "LandingPad": 16140652,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140016,
+        "End": 16140036,
+        "LandingPad": 16140640,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140040,
+        "End": 16140048,
+        "LandingPad": 16140604,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140064,
+        "End": 16140088,
+        "LandingPad": 16140648,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140108,
+        "End": 16140168,
+        "LandingPad": 16140632,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140180,
+        "End": 16140288,
+        "LandingPad": 16140644,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140300,
+        "End": 16140304,
+        "LandingPad": 16140628,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140304,
+        "End": 16140316,
+        "LandingPad": 16140584,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140332,
+        "End": 16140364,
+        "LandingPad": 16140588,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140384,
+        "End": 16140444,
+        "LandingPad": 16140596,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140456,
+        "End": 16140472,
+        "LandingPad": 16140580,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140472,
+        "End": 16140544,
+        "LandingPad": 0,
+        "Action": 0,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140544,
+        "End": 16140548,
+        "LandingPad": 16140624,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140548,
+        "End": 16140552,
+        "LandingPad": 16140620,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140552,
+        "End": 16140556,
+        "LandingPad": 16140616,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140556,
+        "End": 16140560,
+        "LandingPad": 16140612,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140560,
+        "End": 16140564,
+        "LandingPad": 16140608,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140564,
+        "End": 16140572,
+        "LandingPad": 16140636,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140572,
+        "End": 16140576,
+        "LandingPad": 0,
+        "Action": 0,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140576,
+        "End": 16140580,
+        "LandingPad": 16140596,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140580,
+        "End": 16140672,
+        "LandingPad": 0,
+        "Action": 0,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140672,
+        "End": 16140676,
+        "LandingPad": 16140708,
+        "Action": 0,
+        "IsCleanupOnly": true
+      },
+      {
+        "Start": 16140676,
+        "End": 16140720,
+        "LandingPad": 0,
+        "Action": 0,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 16140720,
+        "End": 16140728,
+        "LandingPad": 16140728,
+        "Action": 5,
+        "IsCleanupOnly": false
+      }
+    ],
+    "ExceptionDataIssue": null,
+    "ActionChains": {
+      "3": [
+        {
+          "Address": 5707524,
+          "TypeFilter": 1,
+          "NextDisplacement": -3,
+          "TypeInfo": 35388104,
+          "IsCleanup": false,
+          "IsCatchAll": false
+        },
+        {
+          "Address": 5707522,
+          "TypeFilter": 0,
+          "NextDisplacement": 0,
+          "TypeInfo": null,
+          "IsCleanup": true,
+          "IsCatchAll": false
+        }
+      ],
+      "5": [
+        {
+          "Address": 5707526,
+          "TypeFilter": 2,
+          "NextDisplacement": 0,
+          "TypeInfo": 0,
+          "IsCleanup": false,
+          "IsCatchAll": true
+        }
+      ]
+    },
+    "ActionDataIssue": null,
+    "Personality": {
+      "Address": 15702524,
+      "IndirectSlot": 36766408,
+      "Issue": null
+    }
+  },
+  "rawHex": "FFC301D1FD7B01A9FC6F02A9FA6703A9F85F04A9F65705A9F44F06A994A700D0779B009088824939F76A41F9F50302AAF60301AAF30300AAA8050037409B00B0006C42F9D6D0FA97409B00B0003045F9D3D0FA97409B00B0007042F9D0D0FA97609B0090006C41F9CDD0FA97409B00B0004842F9CAD0FA97609B0090007041F9C7D0FA97409B00D0007442F9C4D0FA97409B00D0008042F9C1D0FA97409B00F0001840F9BED0FA97409B00F0001C40F9BBD0FA97409B00D0008442F9B8D0FA97609B0090006841F9B5D0FA97609B0090007441F9B2D0FA97609B0090007841F9AFD0FA972800805288820939E00240F93DD1FA97E1031FAAF40300AAEB512C94141E00B4F70314AAF50E01F8E00317AAE10315AA8DD0FA97F50314AAB68E01F8E00315AAE10316AA88D0FA97E00314AA130C02F8E10313AA84D0FA97606A40F9001C00B4080040F9612A40F9090541F9020941F920013FD60820201EED020054489B00B0084942F9000140F91ED1FA97E1031FAAF40300AAA672FE97A10240F9E30240F9E00313AAE20314AA2B030094E10300AAE00313AAE2031FAAAB244194E10300AA60020491618200F967D0FA97E00314AAB4000014682A40F9481500B42800805268E20339489B00D0088542F9000140F904D1FA97489B00D0088142F9F60300AA010140F95A081894A80240F9080E00B47D9B00907B9B00905C9B00D0BD7341F97B7741F99C7742F9F7031F2A081940B9FF02086BEA0C0054689B0090087941F9000140F9EFD0FA97F80300AAE1031FAA9D512C94B81300B4F90318AA340F02F8E00319AAE10314AA3FD0FA97280340F9081300B4000D40F9A01200B4489B00F0081D40F9020140F9E103172A91091894E10300AAF90318AA210F01F8E00319AA31D0FA97200340F9E01000B4A10340F9DD810494E10300AAE00318AA018C01F829D0FA97210340F9E00313AA47010094489B00B0087142F9F90300AA000140F9C8D0FA97620340F9FA0300AAE10318AAE3031FAACA71FE97489B00B0086D42F9180140F9081F40F9880000B5E00318AA3F28FA97081F40F9000940F908D44439480000372328FA9708E040B9480000356FD0FA97081F40F9000940F908D44439480000371B28FA97D90B00B4085C40F9020140F9E00319AAE1031AAAE3031FAADB73FE97E10300AA960B00B4CA1E40B9C80A40F9890340F94A050011CA1E00B9A80A00B4CA1A80B90B1940B95F010B6BE200005449050011000D0A8BC91A00B9010C02F8F0CFFA9706000014281140F9086140F9023940F9E00316AAF9091894A80240F9F706001128F3FFB590D0FA97E00316AAE1031FAA9075FE97489B00B0087142F9F40300AA000140F985D0FA97689B0090086D41F9F50300AA020140F9E10313AAE3031FAA8571FE97489B00B0086D42F9160140F9C81E40F9880000B5E00316AAFA27FA97C81E40F9000940F908D4443948000037DE27FA9708E040B9480000352AD0FA97C81E40F9000940F908D4443948000037D627FA97340400B4085C40F9020140F9E00314AAE10315AAE3031FAA9673FE977FE2033909000014489B00B0083145F9E1330091FF330039000140F918D0FA97E1031FAA9F72FE97F44F46A9F65745A9F85F44A9FA6743A9FC6F42A9FD7B41A9FFC30191C0035FD653D0FA9752D0FA9751D0FA9750D0FA974FD0FA974ED0FA974DD0FA974CD0FA974BD0FA97130000141200001411000014100000140F0000140E0000140D0000140C0000140B0000140A0000140900001408000014070000140600001405000014040000140300001402000014010000143F040071010100548E534994140040F9905349947FE20339B40000B5E0031FAAD4FFFF177FE2033905000014E00314AA29D0FA977FE20339540000B59760FE97E00314AA24D0FA97ABA5F597"
+}

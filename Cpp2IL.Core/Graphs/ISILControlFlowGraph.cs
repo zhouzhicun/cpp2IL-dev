@@ -302,42 +302,42 @@ public class ISILControlFlowGraph
 
     public void MergeCallBlocks()
     {
-        var toRemove = new List<Block>();
+        var toRemove = new HashSet<Block>();
 
-        for (var i = 0; i < Blocks.Count; i++)
+        foreach (var block in Blocks)
         {
-            var block = Blocks[i];
-            if (block.BlockType != BlockType.Call) continue;
-
-            if (block.Successors.Count != 1)
-                continue;
-
-            var nextBlock = block.Successors[0];
-
-            // make sure that the next block only has one predecessor (this)
-            if (nextBlock.Predecessors.Count != 1 || nextBlock.Predecessors[0] != block)
-                continue;
-
-            // merge instructions
-            block.Instructions.AddRange(nextBlock.Instructions);
-            block.Successors = nextBlock.Successors;
-
-            // fix up successors predecessors
-            foreach (var successor in nextBlock.Successors)
+            if (toRemove.Contains(block)) continue;
+            // Consume the chain from its surviving owner. Processing an already
+            // merged block again used to strand later instructions in a removed
+            // successor, making Blocks disagree with reachable Instructions.
+            while (block.BlockType == BlockType.Call && block.Successors.Count == 1)
             {
-                for (var j = 0; j < successor.Predecessors.Count; j++)
-                {
-                    if (successor.Predecessors[j] == nextBlock)
-                        successor.Predecessors[j] = block;
-                }
-            }
+                var nextBlock = block.Successors[0];
+                if (nextBlock == block || nextBlock == EntryBlock || nextBlock == ExitBlock
+                    || toRemove.Contains(nextBlock)
+                    || nextBlock.Predecessors.Count != 1 || nextBlock.Predecessors[0] != block) break;
 
-            toRemove.Add(nextBlock);
+                // merge instructions
+                block.Instructions.AddRange(nextBlock.Instructions);
+                block.Successors = nextBlock.Successors;
+
+                // fix up successors predecessors
+                foreach (var successor in nextBlock.Successors)
+                {
+                    for (var j = 0; j < successor.Predecessors.Count; j++)
+                    {
+                        if (successor.Predecessors[j] == nextBlock)
+                            successor.Predecessors[j] = block;
+                    }
+                }
+
+                toRemove.Add(nextBlock);
+                block.CalculateBlockType();
+            }
         }
 
-        // Remove all merged blocks
-        foreach (var removed in toRemove)
-            Blocks.Remove(removed);
+        // Compact once; long call chains must not repeatedly scan the block list.
+        Blocks.RemoveAll(toRemove.Contains);
 
         foreach (var block in Blocks)
             block.CalculateBlockType();

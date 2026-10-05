@@ -1,14 +1,26 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Analysis;
+using Cpp2IL.Core.Model;
 using Cpp2IL.Core.Model.Contexts;
 using Disarm;
 using Disarm.InternalDisassembly;
 using LibCpp2IL.Elf;
+using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.Utils;
 
-internal sealed record TransparentFinallyProof(IReadOnlyList<ulong> LandingPads, IReadOnlyList<ulong> EmptyCalls);
+internal sealed record NativeFieldClear(long Offset, int Bytes);
+internal sealed record NativeExceptionEntryInputs(Func<Arm64Register, ulong?> Constant,
+    Func<Arm64Register, TypeAnalysisContext?>? Metadata = null, Func<Arm64Register, bool>? This = null);
+internal sealed record TransparentFinallyProof(IReadOnlyList<ulong> LandingPads, IReadOnlyList<ulong> EmptyCalls,
+    NativeFieldClear? FieldClear = null)
+{
+    // Exact native contracts proved by this analysis, never reconstructed from
+    // handler placement by the CIL emitter.
+    internal IReadOnlyList<ElfUnwindIndex.CallSite> ProtectedRegions { get; init; } = [];
+}
 
 /// <summary>
 /// Proves that native wrapper bookkeeping and empty cleanup preserve the original exception.
@@ -16,7 +28,10 @@ internal sealed record TransparentFinallyProof(IReadOnlyList<ulong> LandingPads,
 /// </summary>
 internal static class Arm64TransparentFinally
 {
-    internal static TransparentFinallyProof? Find(MethodAnalysisContext method)
+    internal static TransparentFinallyProof? Find(MethodAnalysisContext method) => FindCore(method, false);
+    internal static TransparentFinallyProof? FindFieldCleanup(MethodAnalysisContext method) => FindCore(method, true);
+
+    private static TransparentFinallyProof? FindCore(MethodAnalysisContext method, bool fieldCleanup)
     {
         if (method.NativeUnwindIssue != null || method.NativeUnwindInfo is not { } frame
             || frame.End <= frame.Start || frame.End - frame.Start > 16384
@@ -32,23 +47,69 @@ internal static class Arm64TransparentFinally
         List<Arm64Instruction> code;
         try { code = Disassembler.Disassemble(method.RawBytes.ToArray(), frame.Start, new(true, true, false)).ToList(); }
         catch { return null; }
-        var firstPad = regions.Min(s => s.LandingPad);
-        if (!code.Any(i => i.Address >= firstPad && i.Mnemonic == Arm64Mnemonic.BL && Name(i.BranchTarget) == "_Unwind_Resume")) return null;
-        var protectedUses = regions.Where(r => r.End <= firstPad)
-            .SelectMany(r => code.Where(i => i.Address >= r.Start && i.Address < r.End).Select(i => i.Address)).ToArray();
-        var readOnly = new Dictionary<Arm64Register, ulong?>();
+        var graph = method.NativeExceptionFlow?.Regions;
         ulong? Pointer(ulong at) => elf.IsRelocationReadOnlyRange(at, 8)
             && elf.TryMapVirtualAddressToRaw(at, out var raw) && raw >= 0 && raw <= elf.RawLength - 8
             ? BitConverter.ToUInt64(elf.GetRawBinaryContent().Slice((int)raw, 8)) : null;
-        ulong? Initial(Arm64Register register)
+        var entryState = new Lazy<NativeExceptionEntryState?>(() => graph == null ? null
+            : NativeExceptionEntryState.Describe(code, graph, Pointer));
+        var generic = method.GenericParameters.Count > 0 || method.DeclaringType?.GenericParameters.Count > 0;
+        var parameters = generic ? app.InstructionSet.CallingConventionResolver?.ResolveForNativeBody(method) : null;
+        bool? agreedParameter = null;
+        NativeExceptionEntryInputs Inputs(IReadOnlyList<ElfUnwindIndex.CallSite> entries)
         {
-            if (!readOnly.TryGetValue(register, out var value))
+            var protectedUses = CaptureUses(code, entries, graph);
+            var readOnly = new Dictionary<Arm64Register, ulong?>();
+            var argumentCaptures = new Dictionary<Arm64Register, bool>();
+            var thisCaptures = new Dictionary<Arm64Register, bool>();
+            return new(Initial, InitialMetadata, fieldCleanup ? InitialThis : null);
+
+            ulong? Initial(Arm64Register register)
             {
-                value = ConstantCapture(code, protectedUses, register, Pointer);
-                readOnly.Add(register, value);
-                Trace($"capture {register}: {(value.HasValue ? $"0x{value:X}" : "unproved")}");
+                if (!readOnly.TryGetValue(register, out var value))
+                {
+                    value = entryState.Value?.Constant(protectedUses, register);
+                    readOnly.Add(register, value);
+                    Trace($"entry 0x{entries[0].LandingPad:X} capture {register}: {(value.HasValue ? $"0x{value:X}" : "unproved")}");
+                }
+                return value;
             }
-            return value;
+            bool InitialThis(Arm64Register register)
+            {
+                if (!fieldCleanup || method.IsStatic || method.DeclaringType is not { IsValueType: false }) return false;
+                if (!thisCaptures.TryGetValue(register, out var captured))
+                    thisCaptures[register] = captured = entryState.Value?.Argument(protectedUses, Arm64Register.X0, register) == true;
+                return captured;
+            }
+            TypeAnalysisContext? InitialMetadata(Arm64Register register)
+            {
+                if (!generic
+                    || parameters?.LastOrDefault() is not ISIL.Register parameter
+                    || !Enum.TryParse<Arm64Register>(parameter.Name, out var incoming)
+                    || incoming is < Arm64Register.X0 or > Arm64Register.X7) return null;
+                if (agreedParameter == null)
+                {
+                    var candidates = app.MethodsByAddress.TryGetValue(method.UnderlyingPointer, out var entries)
+                        ? entries.OfType<ConcreteGenericMethodAnalysisContext>().Where(c => ReferenceEquals(c.BaseMethodContext, method)).ToArray() : [];
+                    agreedParameter = (candidates.Length != 0 || !method.ReturnType.HasAnyGenericParameters()
+                            && method.Parameters.All(p => !p.ParameterType.HasAnyGenericParameters()))
+                        && candidates.All(c => app.InstructionSet.CallingConventionResolver?.ResolveForNativeBody(c).LastOrDefault()
+                            is ISIL.Register actual && actual.Name == parameter.Name);
+                }
+                if (agreedParameter != true) return null;
+                if (!argumentCaptures.TryGetValue(register, out var captured))
+                    argumentCaptures[register] = captured = entryState.Value?.Argument(protectedUses, incoming, register) == true;
+                return captured ? new RuntimeMethodInfoAnalysisContext(method, method.CustomAttributeAssembly) : null;
+            }
+        }
+        bool Field(long offset, int bytes)
+        {
+            if (method.DeclaringType == null) return false;
+            var fields = TypeMemoryLayoutIndex.GetOrCreate(app).GetLayout(method.DeclaringType).InstanceFields
+                .Where(f => f.Offset == offset).ToArray();
+            return fields.Length == 1 && fields[0].Size == bytes && fields[0].FieldType.FullName is
+                "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
+                or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
         }
         bool Empty(ulong at)
         {
@@ -61,42 +122,77 @@ internal static class Arm64TransparentFinally
         uint Word(ulong at) => BitConverter.ToUInt32(method.RawBytes.AsSpan().Slice((int)(at - frame.Start), 4));
         return Describe(code, frame, Name, (at, type) => Arm64ExceptionRethrowProof.Find(app, at, type) != null,
             at => Arm64ExceptionRuntimeProof.Find(app, at)?.Operation == NativeExceptionOperation.BeginCatchAndTerminate,
-            Empty, Initial, at => at != 0 && app.LibCpp2IlContext.GetAnyGlobalByAddress(at) != null, Word, tracing ? Trace : null);
+            Empty, _ => null, at => at != 0 && app.LibCpp2IlContext.GetAnyGlobalByAddress(at) != null, Word, tracing ? Trace : null,
+            at => Arm64ExceptionRuntimeProof.Find(app, at)?.Operation == NativeExceptionOperation.ResumeUnwind, Pointer,
+            field: fieldCleanup ? Field : null, entryInputs: Inputs);
     }
 
-    private enum Kind { Unknown, Constant, NativeException, Wrapper, ManagedException, Address, Metadata }
-    private readonly record struct Value(Kind Kind, ulong Number = 0);
+    // Capture at actual exceptional edges, not every instruction in an LSDA
+    // address interval. A register may be prepared inside that interval before
+    // the call. A complete graph is required to narrow the capture points.
+    internal static ulong[] CaptureUses(IReadOnlyList<Arm64Instruction> code,
+        IReadOnlyList<ElfUnwindIndex.CallSite> regions, NativeExceptionRegionGraph? graph)
+        => code.Where(i => regions.Any(r => i.Address >= r.Start && i.Address < r.End
+            && (graph is not { IsComplete: true } || graph.Nodes.TryGetValue(i.Address, out var node)
+                && node.ExceptionalSuccessor == r.LandingPad))).Select(i => i.Address).ToArray();
+
+    private enum Kind { Unknown, Constant, NativeException, Wrapper, ManagedException, Address, Metadata, Page, RuntimeMetadata, ManagedThis }
+    private readonly record struct Value(Kind Kind, ulong Number = 0, TypeAnalysisContext? Type = null);
+
+    // These are candidate native typed-catch + cleanup contracts, not C# handler
+    // classifications. Run still has to prove wrapper identity, all side effects
+    // and preservation of the original exception for every contract.
+    private static ElfUnwindIndex.CallSite[] WrapperRegions(ElfUnwindIndex.Frame frame)
+        => frame.CallSites.Where(s => s.LandingPad != 0 && s.End > s.Start
+            && frame.ActionChains.TryGetValue(s.Action, out var actions) && actions.Count == 2
+            && actions[0].TypeFilter is > 0 and <= int.MaxValue && actions[0].TypeInfo is > 0
+            && actions[1].IsCleanup).ToArray();
 
     internal static TransparentFinallyProof? Describe(IReadOnlyList<Arm64Instruction> code, ElfUnwindIndex.Frame frame,
         Func<ulong, string?> name, Func<ulong, ulong, bool> rethrow, Func<ulong, bool> terminate,
         Func<ulong, bool> empty, Func<Arm64Register, ulong?> initial, Func<ulong, bool> metadataSlot, Func<ulong, uint> word,
-        Action<string>? trace = null)
+        Action<string>? trace = null, Func<ulong, bool>? resume = null, Func<ulong, ulong?>? readOnlyPointer = null,
+        Func<Arm64Register, TypeAnalysisContext?>? initialMetadata = null,
+        Func<Arm64Register, bool>? initialThis = null, Func<long, int, bool>? field = null,
+        Func<IReadOnlyList<ElfUnwindIndex.CallSite>, NativeExceptionEntryInputs>? entryInputs = null)
     {
         if (frame.ExceptionDataIssue != null || frame.ActionDataIssue != null || code.Count == 0
             || code[0].Address != frame.Start || (ulong)code.Count * 4 != frame.End - frame.Start
             || code.Where((i, n) => i.Address != frame.Start + (ulong)n * 4).Any()) return null;
+        var table = frame.CallSites.OrderBy(s => s.Start).ToArray();
+        for (var n = 0; n < table.Length; n++)
+        {
+            var s = table[n];
+            if (s.Start < frame.Start || s.End > frame.End || s.End <= s.Start
+                || (s.Start & 3) != 0 || (s.End & 3) != 0
+                || s.LandingPad != 0 && (s.LandingPad < frame.Start || s.LandingPad >= frame.End || (s.LandingPad & 3) != 0)
+                || n > 0 && table[n - 1].End > s.Start) return null;
+        }
         var regions = frame.CallSites.Where(s => s.LandingPad != 0 && s.End > s.Start).ToArray();
         if (regions.Length == 0) return null;
-        var firstPad = regions.Min(s => s.LandingPad);
-        var primary = regions.Where(s => s.End <= firstPad).ToArray();
-        if (primary.Length == 0 || primary.Any(s => s.LandingPad < firstPad || s.Start < frame.Start)) return null;
+        var primary = WrapperRegions(frame);
+        if (primary.Length == 0) return null;
         var bookkeeping = new HashSet<ulong>(); var throwing = new HashSet<ulong>(); var emptyCalls = new HashSet<ulong>();
         var covered = new HashSet<ulong>();
-        var secondary = new List<(ulong Site, ulong Type, Dictionary<Arm64Register, Value> Registers)>();
-        var primarySeen = new HashSet<(ulong Pad, ulong Type)>(); var remaining = 4096;
+        var secondary = new List<(ulong Site, ulong Type, Dictionary<Arm64Register, Value> Registers, bool Cleared,
+            NativeExceptionEntryInputs Inputs)>();
+        NativeFieldClear? fieldClear = null;
+        var remaining = 4096;
         var wrappers = new HashSet<ulong>();
-        foreach (var region in primary)
+        foreach (var group in primary.GroupBy(r => (r.LandingPad, frame.ActionChains[r.Action][0].TypeInfo,
+                     frame.ActionChains[r.Action][0].TypeFilter)))
         {
-            if (!frame.ActionChains.TryGetValue(region.Action, out var actions) || actions.Count != 2
-                || actions[0].TypeFilter != 1 || actions[0].TypeInfo is not > 0 || !actions[1].IsCleanup) return null;
-            var type = actions[0].TypeInfo.Value;
+            var region = group.First();
+            var action = frame.ActionChains[region.Action][0];
+            var type = action.TypeInfo!.Value;
             wrappers.Add(type);
-            if (primarySeen.Add((region.LandingPad, type))
-                && (!Run(region.LandingPad, true, type) || !Run(region.LandingPad, false, type))) return null;
+            var inputs = entryInputs?.Invoke(group.ToArray()) ?? new(initial, initialMetadata, initialThis);
+            if (!Run(region.LandingPad, true, type, inputs, selector: action.TypeFilter)
+                || !Run(region.LandingPad, false, type, inputs)) return null;
         }
         foreach (var state in secondary.ToArray())
             foreach (var region in regions.Where(r => r.Action == 0 && r.Start == state.Site && r.End == state.Site + 4))
-                if (!Run(region.LandingPad, true, state.Type, state.Registers)) return null;
+                if (!Run(region.LandingPad, true, state.Type, state.Inputs, state.Registers, state.Cleared)) return null;
         // The remaining entries may protect only trivial wrapper disposal or a rethrow
         // inside native cleanup. Never hide an unrelated catch/finally in the same FDE.
         foreach (var region in regions.Except(primary))
@@ -110,20 +206,25 @@ internal static class Arm64TransparentFinally
                 || protectedCode.Any(i => !covered.Contains(i.Address))) return null;
         }
         // At least one real no-op cleanup must have been proved, not just a terminal call.
-        return emptyCalls.Count == 0 || wrappers.Count != 1 ? null
-            : new(primary.Select(s => s.LandingPad).Distinct().ToArray(), emptyCalls.Order().ToArray());
+        return (field == null ? emptyCalls.Count == 0 : fieldClear == null) || wrappers.Count != 1 ? null
+            : new(primary.Select(s => s.LandingPad).Distinct().ToArray(), emptyCalls.Order().ToArray(), fieldClear)
+                { ProtectedRegions = Array.AsReadOnly(primary) };
 
-        bool Run(ulong at, bool managed, ulong type, Dictionary<Arm64Register, Value>? seed = null)
+        bool Run(ulong at, bool managed, ulong type, NativeExceptionEntryInputs inputs,
+            Dictionary<Arm64Register, Value>? seed = null, bool cleared = false,
+            long selector = 0)
         {
             var registers = seed == null ? new Dictionary<Arm64Register, Value>() : new(seed);
             var seen = new HashSet<ulong>(); bool? equal = null; var caught = false; var began = seed != null;
             registers[Arm64Register.X0] = new(Kind.NativeException);
-            registers[Arm64Register.X1] = new(Kind.Constant, managed ? 1UL : 0UL);
+            registers[Arm64Register.X1] = new(Kind.Constant, unchecked((ulong)selector));
             Value Get(Arm64Register r)
             {
                 var x = Alias(r);
                 if (!registers.TryGetValue(x, out var value))
-                    registers[x] = value = initial(x) is { } pointer ? new(Kind.Constant, pointer) : default;
+                    registers[x] = value = inputs.This?.Invoke(x) == true ? new(Kind.ManagedThis)
+                        : inputs.Constant(x) is { } pointer ? new(Kind.Constant, pointer)
+                        : inputs.Metadata?.Invoke(x) is { } metadata ? new(Kind.RuntimeMetadata, Type: metadata) : default;
                 return r is >= Arm64Register.W0 and <= Arm64Register.W30
                     ? value.Kind == Kind.Constant ? new(Kind.Constant, value.Number & uint.MaxValue) : default : value;
             }
@@ -144,6 +245,23 @@ internal static class Arm64TransparentFinally
                 trace?.Invoke($"{(managed ? "managed" : "foreign")} {(seed == null ? "primary" : "secondary")} 0x{at:X}: {i}");
                 switch (i.Mnemonic)
                 {
+                    case Arm64Mnemonic.STR:
+                    case Arm64Mnemonic.STRB:
+                    case Arm64Mnemonic.STRH:
+                        var width = i.Op0Reg == Arm64Register.W31
+                            ? i.Mnemonic == Arm64Mnemonic.STRB ? 1 : i.Mnemonic == Arm64Mnemonic.STRH ? 2 : 4
+                            : i.Op0Reg == Arm64Register.X31 && i.Mnemonic == Arm64Mnemonic.STR ? 8 : 0;
+                        if (field == null || cleared || width == 0 || i.MemIndexMode != Arm64MemoryIndexMode.Offset
+                            || i.MemAddendReg != Arm64Register.INVALID || Get(i.MemBase).Kind != Kind.ManagedThis
+                            || !field(i.MemOffset, width)) return false;
+                        var effect = new NativeFieldClear(i.MemOffset, width);
+                        if (fieldClear != null && fieldClear != effect) return false;
+                        fieldClear = effect; cleared = true;
+                        break;
+                    case Arm64Mnemonic.ADRP:
+                        if (i.Op0Reg is < Arm64Register.X0 or > Arm64Register.X30) return false;
+                        Set(i.Op0Reg, new(Kind.Page, unchecked((ulong)((long)(at & ~0xfffUL) + i.Op1Imm))));
+                        break;
                     case Arm64Mnemonic.MOV:
                         if (Arm64FunctionBoundaryProber.RegisterNumber(i.Op0Reg) is < 0 or > 30 || i.Op2Kind != Arm64OperandKind.None) return false;
                         if (i.Op1Kind == Arm64OperandKind.Immediate) Set(i.Op0Reg, new(Kind.Constant, unchecked((ulong)i.Op1Imm)));
@@ -161,15 +279,24 @@ internal static class Arm64TransparentFinally
                         break;
                     case Arm64Mnemonic.ADD:
                         if (i.Op0Reg is < Arm64Register.X0 or > Arm64Register.X30
-                            || i.Op1Reg != Arm64Register.X31 || i.Op2Kind != Arm64OperandKind.Immediate) return false;
-                        Set(i.Op0Reg, new(Kind.Address)); break; // inert address passed only to a proved empty leaf
+                            || i.Op2Kind != Arm64OperandKind.Immediate || (word(at) & (1U << 22)) != 0) return false;
+                        if (i.Op1Reg == Arm64Register.X31) Set(i.Op0Reg, new(Kind.Address));
+                        else if (Get(i.Op1Reg) is { Kind: Kind.Page } page)
+                            Set(i.Op0Reg, new(Kind.Constant, unchecked((ulong)((long)page.Number + i.Op2Imm))));
+                        else return false;
+                        break; // inert addresses; dereferences still need their own proof
                     case Arm64Mnemonic.LDR:
                         if (i.Op0Reg is < Arm64Register.X0 or > Arm64Register.X30
-                            || i.MemIndexMode != Arm64MemoryIndexMode.Offset || i.MemAddendReg != Arm64Register.INVALID
-                            || i.MemOffset != 0) return false;
+                            || i.MemIndexMode != Arm64MemoryIndexMode.Offset || i.MemAddendReg != Arm64Register.INVALID) return false;
                         var basis = Get(i.MemBase);
-                        if (basis.Kind == Kind.Wrapper) Set(i.Op0Reg, new(Kind.ManagedException));
-                        else if (basis.Kind == Kind.Constant && metadataSlot(basis.Number)) Set(i.Op0Reg, new(Kind.Metadata));
+                        if (basis.Kind == Kind.Page && readOnlyPointer?.Invoke(unchecked((ulong)((long)basis.Number + i.MemOffset))) is { } pointer)
+                            Set(i.Op0Reg, new(Kind.Constant, pointer));
+                        else if (i.MemOffset == 0 && basis.Kind == Kind.Wrapper) Set(i.Op0Reg, new(Kind.ManagedException));
+                        else if (i.MemOffset == 0 && basis.Kind == Kind.Constant && metadataSlot(basis.Number)) Set(i.Op0Reg, new(Kind.Metadata));
+                        else if (basis.Kind == Kind.RuntimeMetadata && RgctxResolver.ResolveLoad(basis.Type, i.MemOffset, 8) is { } resolved)
+                            Set(i.Op0Reg, new(Kind.RuntimeMetadata, Type: resolved));
+                        else if (basis.Kind == Kind.RuntimeMetadata && OpaqueRgctxSlot(basis.Type, i.MemOffset))
+                            Set(i.Op0Reg, new(Kind.Metadata));
                         else return false;
                         break;
                     case Arm64Mnemonic.CMP:
@@ -198,12 +325,13 @@ internal static class Arm64TransparentFinally
                         else if (name(callee) == "__cxa_end_catch" && managed && caught)
                         {
                             Clobber(); caught = false; bookkeeping.Add(at);
-                            secondary.Add((at, type, new(registers)));
+                            secondary.Add((at, type, new(registers), cleared, inputs));
                         }
                         else if (empty(callee)) { emptyCalls.Add(at); equal = null; }
                         else if (managed && began && !caught && argument.Kind == Kind.ManagedException && rethrow(callee, type))
-                        { throwing.Add(at); return true; }
-                        else if (!managed && argument.Kind == Kind.NativeException && name(callee) == "_Unwind_Resume") return true;
+                        { throwing.Add(at); return field == null || cleared; }
+                        else if (!managed && argument.Kind == Kind.NativeException
+                            && (name(callee) == "_Unwind_Resume" || resume?.Invoke(callee) == true)) return field == null || cleared;
                         else return false;
                         break;
                     default: return false;
@@ -212,55 +340,95 @@ internal static class Arm64TransparentFinally
             }
             return false;
         }
-        bool InRange(ulong at) => at >= firstPad && at < frame.End && (at - frame.Start) % 4 == 0;
+        // A compiler may share the normal cleanup block with the exceptional
+        // path. Its physical position is irrelevant: Run must still prove every
+        // executed effect and end in the original exception's rethrow/resume.
+        bool InRange(ulong at) => at >= frame.Start && at < frame.End && (at - frame.Start) % 4 == 0;
         int Index(ulong at) => checked((int)((at - frame.Start) / 4));
     }
 
     private static Arm64Register Alias(Arm64Register r)
         => r is >= Arm64Register.W0 and <= Arm64Register.W31 ? Arm64Register.X0 + (r - Arm64Register.W0) : r;
 
-    internal static ulong? ConstantCapture(IReadOnlyList<Arm64Instruction> code, IReadOnlyList<ulong> uses,
-        Arm64Register register, Func<ulong, ulong?> readOnlyPointer)
+    // A constrained-call slot can be read without guessing its eventual method.
+    // This opaque value cannot be dereferenced/called by this proof; only the
+    // separately proven RET-only cleanup may consume it as an unused argument.
+    private static bool OpaqueRgctxSlot(TypeAnalysisContext? source, long offset)
     {
-        if (register is < Arm64Register.X19 or > Arm64Register.X28 || uses.Count == 0) return null;
-        var limit = uses.Max();
-        var prefix = code.Where(i => i.Address <= limit).ToArray();
-        // Reject instructions with unmodelled implicit or multiple GPR outputs. The native
-        // instruction decoder covers more ISA forms than this immutable-capture proof.
-        if (prefix.Any(i => !KnownEffects(i))) return null;
-        var definitions = prefix.Where(Writes).ToArray();
-        if (definitions.Length != 2 || definitions[0].Mnemonic != Arm64Mnemonic.ADRP
-            || definitions[0].Op0Reg != register || definitions[1].Mnemonic != Arm64Mnemonic.LDR
-            || definitions[1].Op0Reg != register || definitions[1].MemBase != register
-            || definitions[1].MemAddendReg != Arm64Register.INVALID || definitions[1].MemIndexMode != Arm64MemoryIndexMode.Offset) return null;
-        // Reject paths that reach any protected region without loading the constant.
-        foreach (var (capture, targets) in new[]
-                 { (definitions[0].Address, new HashSet<ulong> { definitions[1].Address }), (definitions[1].Address, uses.ToHashSet()) })
+        var entries = source switch
         {
-          var pending = new Stack<ulong>(); var seen = new HashSet<ulong>(); pending.Push(code[0].Address);
-          while (pending.TryPop(out var at))
-          {
-            if (at == capture || !seen.Add(at)) continue;
-            if (targets.Contains(at)) return null;
-            var index = (at - code[0].Address) / 4;
-            if (at < code[0].Address || index >= (ulong)code.Count || (at & 3) != 0) continue;
-            var i = code[(int)index];
-            if (i.Mnemonic is Arm64Mnemonic.BR or Arm64Mnemonic.BC || i.Mnemonic.ToString().StartsWith("BRA", StringComparison.Ordinal)) return null;
+            RgctxTableTypeAnalysisContext table => (table.OwnerType is GenericInstanceTypeAnalysisContext instance
+                ? instance.GenericType : table.OwnerType).Definition?.RgctXs,
+            MethodRgctxTableTypeAnalysisContext table => (table.OwnerMethod is ConcreteGenericMethodAnalysisContext instance
+                ? instance.BaseMethodContext : table.OwnerMethod).Definition?.RgctXs,
+            _ => null
+        };
+        return entries != null && OpaqueRgctxSlot(entries.Length, offset, index => entries[index].type);
+    }
+
+    internal static bool OpaqueRgctxSlot(int count, long offset, Func<int, Il2CppRGCTXDataType> kind)
+        => offset >= 0 && offset % 8 == 0 && offset / 8 < count
+            && kind((int)(offset / 8)) == Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_CONSTRAINED;
+
+    internal static ulong? ConstantCapture(IReadOnlyList<Arm64Instruction> code, IReadOnlyList<ulong> uses,
+        Arm64Register register, Func<ulong, ulong?> readOnlyPointer, NativeExceptionRegionGraph? graph = null)
+    {
+        if (register is < Arm64Register.X19 or > Arm64Register.X28 || uses.Count == 0 || code.Count == 0
+            || graph is { IsComplete: false }) return null;
+        var targets = uses.ToHashSet();
+        var reached = new HashSet<ulong>();
+        var values = new HashSet<ulong>();
+        // Track reaching page/pointer values, not the number of assignments in
+        // the entire method. Earlier uses of this register need not carry the
+        // same value; all paths reaching the protected uses must agree.
+        var pending = new Stack<(ulong Address, int State, ulong Value)>();
+        var seen = new HashSet<(ulong, int, ulong)>(); pending.Push((code[0].Address, 0, 0));
+        var budget = 32768;
+        while (pending.TryPop(out var current))
+        {
+            if (--budget < 0) return null;
+            var (at, state, value) = current;
+            if (!seen.Add(current)) continue;
+            if (at < code[0].Address || (at - code[0].Address) / 4 >= (ulong)code.Count || (at & 3) != 0) continue;
+            if (targets.Contains(at))
+            {
+                reached.Add(at);
+                if (state != 2) return null;
+                values.Add(value);
+                if (values.Count != 1) return null;
+            }
+            var i = code[(int)((at - code[0].Address) / 4)];
+            if (!KnownEffects(i) || graph == null && i.Mnemonic is Arm64Mnemonic.BR or Arm64Mnemonic.BC) return null;
+            if (i.Mnemonic == Arm64Mnemonic.ADRP && i.Op0Reg == register)
+            { state = 1; value = unchecked((ulong)((long)(at & ~0xfffUL) + i.Op1Imm)); }
+            else if (i.Mnemonic == Arm64Mnemonic.LDR && i.Op0Reg == register && i.MemBase == register
+                && i.MemAddendReg == Arm64Register.INVALID && i.MemIndexMode == Arm64MemoryIndexMode.Offset)
+            {
+                var pointer = state == 1 ? readOnlyPointer(unchecked((ulong)((long)value + i.MemOffset))) : null;
+                state = pointer.HasValue ? 2 : 0; value = pointer ?? 0;
+            }
+            else if (Writes(i, register)) { state = 0; value = 0; }
+            if (graph != null)
+            {
+                if (!graph.Nodes.TryGetValue(at, out var node)) return null;
+                foreach (var next in node.Successors) pending.Push((next, state, value));
+                continue;
+            }
             if (i.Mnemonic is Arm64Mnemonic.RET or Arm64Mnemonic.RETAA or Arm64Mnemonic.RETAB) continue;
             if (i.Mnemonic == Arm64Mnemonic.B)
             {
-                pending.Push(i.BranchTarget);
+                pending.Push((i.BranchTarget, state, value));
                 if (i.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL) continue;
             }
-            if (i.Mnemonic is Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ) pending.Push(unchecked((ulong)((long)at + i.Op1Imm)));
-            if (i.Mnemonic is Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ) pending.Push(unchecked((ulong)((long)at + i.Op2Imm)));
-            pending.Push(at + 4);
-          }
+            if (i.Mnemonic is Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ) pending.Push((unchecked((ulong)((long)at + i.Op1Imm)), state, value));
+            if (i.Mnemonic is Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ) pending.Push((unchecked((ulong)((long)at + i.Op2Imm)), state, value));
+            pending.Push((at + 4, state, value));
         }
-        var slot = unchecked((ulong)((long)(definitions[0].Address & ~0xfffUL) + definitions[0].Op1Imm + definitions[1].MemOffset));
-        return readOnlyPointer(slot);
+        if (!targets.IsSubsetOf(reached)) return null;
+        return values.Count == 1 ? values.Single() : null;
+    }
 
-        bool Writes(Arm64Instruction i)
+    internal static bool Writes(Arm64Instruction i, Arm64Register register)
         {
             if (i.MemIndexMode is Arm64MemoryIndexMode.PreIndex or Arm64MemoryIndexMode.PostIndex && Alias(i.MemBase) == register) return true;
             if (i.Mnemonic is Arm64Mnemonic.LDP or Arm64Mnemonic.LDNP or Arm64Mnemonic.LDPSW or Arm64Mnemonic.LDXP or Arm64Mnemonic.LDAXP
@@ -271,16 +439,62 @@ internal static class Arm64TransparentFinally
                     or Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ
                     or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ or Arm64Mnemonic.BLR);
         }
+
+    internal static bool ArgumentCapture(IReadOnlyList<Arm64Instruction> code, IReadOnlyList<ulong> uses,
+        Arm64Register incoming, Arm64Register captured, NativeExceptionRegionGraph? graph = null)
+    {
+        if (incoming is < Arm64Register.X0 or > Arm64Register.X7 || captured is < Arm64Register.X19 or > Arm64Register.X28
+            || uses.Count == 0 || code.Count == 0 || graph is { IsComplete: false }) return false;
+        var targets = uses.ToHashSet(); var reached = new HashSet<ulong>();
+        var pending = new Stack<(ulong Address, uint Aliases)>(); var seen = new HashSet<(ulong, uint)>();
+        uint Bit(Arm64Register r) => r is >= Arm64Register.X0 and <= Arm64Register.X30 ? 1U << (r - Arm64Register.X0) : 0;
+        pending.Push((code[0].Address, Bit(incoming))); var budget = 32768;
+        while (pending.TryPop(out var state))
+        {
+            if (--budget < 0) return false;
+            if (!seen.Add(state)) continue;
+            var (at, aliases) = state;
+            if (at < code[0].Address || (at & 3) != 0 || (at-code[0].Address)/4 >= (ulong)code.Count) continue;
+            if (targets.Contains(at))
+            { reached.Add(at); if ((aliases & Bit(captured)) == 0) return false; }
+            var instruction = code[(int)((at-code[0].Address)/4)];
+            if (!KnownEffects(instruction) || graph == null && instruction.Mnemonic is Arm64Mnemonic.BR or Arm64Mnemonic.BC) return false;
+            var copy = instruction.Mnemonic == Arm64Mnemonic.MOV && instruction.Op1Kind == Arm64OperandKind.Register
+                && instruction.Op2Kind == Arm64OperandKind.None && Bit(instruction.Op0Reg) != 0
+                && (aliases & Bit(instruction.Op1Reg)) != 0;
+            for (var r = Arm64Register.X0; r <= Arm64Register.X30; r++) if (Writes(instruction,r)) aliases &= ~Bit(r);
+            if (copy) aliases |= Bit(instruction.Op0Reg);
+            if (instruction.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR) aliases &= ~(((1U<<19)-1) | Bit(Arm64Register.X30));
+            if (graph != null)
+            {
+                if (!graph.Nodes.TryGetValue(at, out var node)) return false;
+                foreach (var next in node.Successors) pending.Push((next, aliases));
+                continue;
+            }
+            if (instruction.Mnemonic == Arm64Mnemonic.RET) continue;
+            if (instruction.Mnemonic == Arm64Mnemonic.B)
+            {
+                pending.Push((instruction.BranchTarget,aliases));
+                if (instruction.MnemonicConditionCode is Arm64ConditionCode.NONE or Arm64ConditionCode.AL) continue;
+            }
+            if (instruction.Mnemonic is Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ)
+                pending.Push((unchecked((ulong)((long)at+instruction.Op1Imm)),aliases));
+            if (instruction.Mnemonic is Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)
+                pending.Push((unchecked((ulong)((long)at+instruction.Op2Imm)),aliases));
+            pending.Push((at+4,aliases));
+        }
+        return targets.IsSubsetOf(reached);
     }
 
-    private static bool KnownEffects(Arm64Instruction i) => i.Mnemonic is
-        Arm64Mnemonic.ADR or Arm64Mnemonic.ADRP or Arm64Mnemonic.MOV or Arm64Mnemonic.MOVK or Arm64Mnemonic.MOVZ
+    internal static bool KnownEffects(Arm64Instruction i) => i.Mnemonic is
+        Arm64Mnemonic.ADR or Arm64Mnemonic.ADRP or Arm64Mnemonic.MOV or Arm64Mnemonic.MOVK or Arm64Mnemonic.MOVZ or Arm64Mnemonic.MOVI
         or Arm64Mnemonic.LDR or Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH or Arm64Mnemonic.LDRSB or Arm64Mnemonic.LDRSH
         or Arm64Mnemonic.LDRSW or Arm64Mnemonic.LDUR or Arm64Mnemonic.LDURB or Arm64Mnemonic.LDURH
         or Arm64Mnemonic.STR or Arm64Mnemonic.STRB or Arm64Mnemonic.STRH or Arm64Mnemonic.STUR or Arm64Mnemonic.STURB
         or Arm64Mnemonic.STURH or Arm64Mnemonic.STP or Arm64Mnemonic.LDP or Arm64Mnemonic.STNP or Arm64Mnemonic.LDNP
         or Arm64Mnemonic.ADD or Arm64Mnemonic.ADDS or Arm64Mnemonic.SUB or Arm64Mnemonic.SUBS
-        or Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST or Arm64Mnemonic.CINC or Arm64Mnemonic.CSET
+        or Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST or Arm64Mnemonic.FCMP or Arm64Mnemonic.FCMPE
+        or Arm64Mnemonic.CINC or Arm64Mnemonic.CSET
         or Arm64Mnemonic.CSEL or Arm64Mnemonic.AND or Arm64Mnemonic.ANDS or Arm64Mnemonic.ORR or Arm64Mnemonic.EOR
         or Arm64Mnemonic.LSL or Arm64Mnemonic.LSR or Arm64Mnemonic.ASR or Arm64Mnemonic.MUL or Arm64Mnemonic.MADD
         or Arm64Mnemonic.MSUB or Arm64Mnemonic.UBFX or Arm64Mnemonic.SBFX or Arm64Mnemonic.NOP

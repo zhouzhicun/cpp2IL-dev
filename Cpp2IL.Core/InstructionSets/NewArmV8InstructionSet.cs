@@ -209,7 +209,8 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             adrpOffsets.Clear();
 
         CombinedInstructionPrepass(insns, context);
-        _ = Arm64CallPreanalysis.For(context.AppContext, insns, context);
+        var callEvidence = Arm64CallPreanalysis.For(context.AppContext, insns, context);
+        context.NativeExceptionFlow = NativeExceptionFlow.Capture(context, insns, callEvidence);
 
         var instructions = new List<Instruction>();
         var addresses = new List<ulong>();
@@ -226,7 +227,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 instructions.Add(new Instruction(index, OpCode.Return));
             else if (Arm64FullySharedBody.Find(context) != null && CallingConventions.NativeBodyReturnBuffer(context) is { } sharedBuffer)
                 instructions.Add(new Instruction(index, OpCode.Return, sharedBuffer));
-            else if (Arm64HfaLayout.Get(context.ReturnType) is { } layout)
+            else if ((Arm64HfaLayout.Get(context.ReturnType) ?? Analysis.NativeGenericHfaLayout.Get(context, context.ReturnType)) is { } layout)
             {
                 var returned = new Register(null, "HFARESULT");
                 instructions.Add(new Instruction(index++, OpCode.PackFloatAggregate,
@@ -243,6 +244,11 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             var instruction = instructions[i];
 
             if (instruction.OpCode != OpCode.Jump && instruction.OpCode != OpCode.ConditionalJump)
+                continue;
+
+            // Intrinsic-local labels are instruction identities. They remain unique
+            // when an outlined body is expanded more than once at the same native VA.
+            if (instruction.Operands[0] is Instruction)
                 continue;
 
             var targetAddress = ((Immediate)instruction.Operands[0]).UnsignedValue;
@@ -784,7 +790,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 Add(address, OpCode.Return);
             else if (Arm64FullySharedBody.Find(context) != null && CallingConventions.NativeBodyReturnBuffer(context) is { } sharedBuffer)
                 Add(address, OpCode.Return, sharedBuffer);
-            else if (Arm64HfaLayout.Get(context.ReturnType) is { } layout)
+            else if ((Arm64HfaLayout.Get(context.ReturnType) ?? Analysis.NativeGenericHfaLayout.Get(context, context.ReturnType)) is { } layout)
             {
                 var returned = new Register(null, "HFARESULT");
                 Add(address, OpCode.PackFloatAggregate, new List<IOperand> { returned, context.ReturnType }
@@ -889,6 +895,30 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     if (op is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
                         shifted.IntegerShiftWidth = source is >= Arm64Register.W0 and <= Arm64Register.W31 ? 32 : 64;
                 });
+        }
+
+        // Register 31 is SP in immediate/extended ADD/SUB, but ZR in the shifted
+        // register form. The raw encoding also covers UXTX/LSL aliases whose
+        // decoded extension can be omitted. Do not carry an SP value linearly:
+        // stack analysis and SSA resolve the explicit writes across the CFG.
+        bool IsExtendedAddSubtract()
+            => IsExtendedAddSubtractEncoding(instruction, context);
+
+        IOperand CurrentStackAddress(bool word)
+        {
+            IOperand current = new AddressOf(new StackOffset((int)_inlineSpBias));
+            if (!word) return current;
+            var lowWord = new Register(null, "SP_WORD_SOURCE");
+            Add(address, OpCode.Convert, lowWord, context.AppContext.SystemTypes.SystemUInt32Type,
+                current, context.AppContext.SystemTypes.SystemUInt64Type);
+            return lowWord;
+        }
+
+        IOperand AddSubtractSource(int operandIndex, bool stackForm)
+        {
+            var register = operandIndex == 0 ? instruction.Op0Reg : instruction.Op1Reg;
+            return stackForm && IsReg31(register)
+                ? CurrentStackAddress(IsWRegister(register)) : ConvertOperand(instruction, operandIndex);
         }
 
         var flagN = new Register(null, "N");
@@ -1027,6 +1057,32 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             case Arm64Mnemonic.MOV:
             case Arm64Mnemonic.MOVZ:
             case Arm64Mnemonic.FMOV:
+                // A decoder may name ADD <Wd|Xd|WSP|SP>,<Wn|Xn|WSP|SP>,#0 MOV.
+                // ORR's MOV alias still reads/writes ZR: only native ADD evidence
+                // permits an SP interpretation here.
+                if (instruction.Mnemonic == Arm64Mnemonic.MOV
+                    && TryReadNativeWord(instruction, context, out var moveEncoding)
+                    && (moveEncoding & 0x7FFFFC00U) == 0x11000000U
+                    && ((moveEncoding & 31) == 31 || ((moveEncoding >> 5) & 31) == 31))
+                {
+                    var word = (moveEncoding & 0x80000000U) == 0;
+                    var destinationNumber = (int)(moveEncoding & 31);
+                    var sourceNumber = (int)((moveEncoding >> 5) & 31);
+                    if (!word && destinationNumber == 31 && sourceNumber == 31)
+                    {
+                        Add(address, OpCode.ShiftStack, Imm(0));
+                        break;
+                    }
+                    var destination = destinationNumber == 31 ? new Register(null, "ARM64_SP")
+                        : Reg((word ? Arm64Register.W0 : Arm64Register.X0) + destinationNumber);
+                    var source = sourceNumber == 31 ? CurrentStackAddress(word)
+                        : Reg((word ? Arm64Register.W0 : Arm64Register.X0) + sourceNumber);
+                    if (word)
+                        Add(address, OpCode.Convert, destination, context.AppContext.SystemTypes.SystemUInt32Type, source);
+                    else
+                        Add(address, OpCode.Move, destination, source).IntegerMoveWidth = 64;
+                    break;
+                }
                 if (instruction.Op0Kind == Arm64OperandKind.Register && IsReg31(instruction.Op0Reg))
                 {
                     Add(address, OpCode.Nop); // write to xzr, discard
@@ -1377,26 +1433,44 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 {
                     var isSubtract = instruction.Mnemonic is Arm64Mnemonic.SUB or Arm64Mnemonic.SUBS;
                     var setsFlags = instruction.Mnemonic is Arm64Mnemonic.ADDS or Arm64Mnemonic.SUBS;
+                    var word = IsWRegister(instruction.Op0Reg);
+                    var stackForm = instruction.Op2Kind == Arm64OperandKind.Immediate || IsExtendedAddSubtract();
+                    var writesStack = IsReg31(instruction.Op0Reg) && stackForm && !setsFlags;
 
                     // stack pointer adjustment
-                    if (IsReg31(instruction.Op0Reg) && IsReg31(instruction.Op1Reg) && instruction.Op2Kind == Arm64OperandKind.Immediate && !setsFlags)
+                    if (writesStack && !word && IsReg31(instruction.Op1Reg) && instruction.Op2Kind == Arm64OperandKind.Immediate)
                     {
                         Add(address, OpCode.ShiftStack, Imm(isSubtract ? -instruction.Op2Imm : instruction.Op2Imm));
                         break;
                     }
 
-                    // in the immediate forms register 31 is sp, so this takes the address of a stack slot
-                    if (IsReg31(instruction.Op1Reg) && instruction.Op2Kind == Arm64OperandKind.Immediate && !IsReg31(instruction.Op0Reg))
+                    // A full-width, non-flag-setting SP assignment by +/- zero
+                    // copies its source address. Preserve that value-transfer proof
+                    // instead of introducing an otherwise untyped arithmetic result.
+                    if (writesStack && !word && instruction.Op2Kind == Arm64OperandKind.Immediate && instruction.Op2Imm == 0)
                     {
-                        var slot = new StackOffset((int)((isSubtract ? -instruction.Op2Imm : instruction.Op2Imm) + _inlineSpBias));
-                        Add(address, OpCode.Move, ConvertOperand(instruction, 0), new AddressOf(slot));
+                        Add(address, OpCode.Move, new Register(null, "ARM64_SP"), ConvertOperand(instruction, 1)).IntegerMoveWidth = 64;
                         break;
                     }
 
-                    var src1 = ConvertOperand(instruction, 1);
+                    // in the immediate forms register 31 is sp, so this takes the address of a stack slot
+                    if (!word && !setsFlags && IsReg31(instruction.Op1Reg)
+                        && instruction.Op2Kind == Arm64OperandKind.Immediate && !IsReg31(instruction.Op0Reg))
+                    {
+                        var slot = new StackOffset((int)((isSubtract ? -instruction.Op2Imm : instruction.Op2Imm) + _inlineSpBias));
+                        // Dynamic-stack analysis replaces this address with the current SP
+                        // (or an SP-relative temporary). Keep the native full-width transfer
+                        // evidence after that rewrite; WSP and flag-setting forms stay below.
+                        Add(address, OpCode.Move, ConvertOperand(instruction, 0), new AddressOf(slot)).IntegerMoveWidth = 64;
+                        break;
+                    }
+
+                    var src1 = AddSubtractSource(1, stackForm);
                     var src2 = ShiftedOperand(2);
-                    // a discarded result means this is only about the flags
-                    var dest = IsReg31(instruction.Op0Reg) ? new Register(null, "TEMP") : ConvertOperand(instruction, 0);
+                    // Flag-setting forms and shifted-register forms discard Rd=31.
+                    // A WSP write is a zero-extended low word, never a full pointer.
+                    var dest = writesStack ? new Register(null, word ? "SP_WORD_RESULT" : "ARM64_SP")
+                        : IsReg31(instruction.Op0Reg) ? new Register(null, "TEMP") : ConvertOperand(instruction, 0);
 
                     // adrp page + add #offset is one address: the two instructions are read together (the scheduler
                     // may separate them), so the address is a single immediate the resolvers can look up
@@ -1420,11 +1494,14 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     if (setsFlags && !isSubtract)
                         EmitAdditionFlags(src1, src2);
                     Add(address, isSubtract ? OpCode.Subtract : OpCode.Add, dest, src1, src2);
+                    if (writesStack && word)
+                        Add(address, OpCode.Convert, new Register(null, "ARM64_SP"),
+                            context.AppContext.SystemTypes.SystemUInt32Type, dest);
 
                     break;
                 }
             case Arm64Mnemonic.CMP:
-                EmitCompareFlags(ConvertOperand(instruction, 0), ShiftedOperand(1));
+                EmitCompareFlags(AddSubtractSource(0, instruction.Op1Kind == Arm64OperandKind.Immediate || IsExtendedAddSubtract()), ShiftedOperand(1));
                 break;
             case Arm64Mnemonic.FCMP:
             case Arm64Mnemonic.FCMPE:
@@ -1438,7 +1515,7 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             case Arm64Mnemonic.CMN:
                 // Negating the right operand and subtracting is not equivalent for all NZCV bits:
                 // zero and the minimum signed value have different carry/overflow behavior.
-                EmitAdditionFlags(ConvertOperand(instruction, 0), ShiftedOperand(1));
+                EmitAdditionFlags(AddSubtractSource(0, instruction.Op1Kind == Arm64OperandKind.Immediate || IsExtendedAddSubtract()), ShiftedOperand(1));
                 break;
             case Arm64Mnemonic.TST:
                 {
@@ -1807,12 +1884,44 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                 if (Utils.Arm64ImportResolver.GetImportName(context.AppContext, instruction.BranchTarget) is { } modfImport && modfImport is "modf" or "modff"
                     && FindMathMethod(context, "Truncate", 1, modfImport == "modff") is { } truncate)
                 {
+                    // Math.Truncate is a synthetic call inside one native modf operation.
+                    // Snapshot the native out pointer before that call: X0 is caller-saved,
+                    // but the semantic store still targets the original argument. Keeping
+                    // it in a private temporary lets frame analysis version the store before SSA.
+                    var outputAddress = new Register(null, "MODF_OUTPUT_ADDRESS");
+                    Add(address, OpCode.Move, outputAddress, new Register(null, "X0")).IntegerMoveWidth = 64;
+                    var single = modfImport == "modff";
+                    var scalar = single ? context.AppContext.SystemTypes.SystemSingleType : context.AppContext.SystemTypes.SystemDoubleType;
+                    var integer = single ? context.AppContext.SystemTypes.SystemUInt32Type : context.AppContext.SystemTypes.SystemUInt64Type;
+                    var input = new Register(null, "MODF_INPUT");
+                    Add(address, OpCode.Convert, input, scalar, new Register(null, "V0"));
                     var integral = new Register(null, "TEMPMODF");
-                    Add(address, OpCode.Call, truncate, integral, new Register(null, "V0"));
+                    var truncateCall = Add(address, OpCode.Call, truncate, integral, input);
+                    truncateCall.CallArgumentLayout = CallArgumentLayout.Signature;
+                    if (single && truncate.ReturnType.FullName == "System.Double")
+                        Add(address, OpCode.Convert, integral, scalar, integral);
                     // This semantic store is the complete out value promised by modf/modff, not an
                     // unannotated native transfer whose width a later pass may guess from the pointer.
-                    Add(address, OpCode.Move, new MemoryOperand(new Register(null, "X0"), null, 0), integral).AggregateStoreSize = modfImport == "modff" ? 4 : 8;
-                    Add(address, OpCode.Subtract, new Register(null, "V0"), new Register(null, "V0"), integral);
+                    Add(address, OpCode.Move, new MemoryOperand(outputAddress, null, 0), integral).AggregateStoreSize = single ? 4 : 8;
+                    // Integral inputs (including infinities and either zero) return zero with
+                    // the input sign. Subtraction alone loses -0 and turns infinity into NaN.
+                    // NaNs compare unequal and retain their NaN result on the subtraction path.
+                    var isIntegral = new Register(null, "MODF_IS_INTEGRAL");
+                    Add(address, OpCode.CheckEqual, isIntegral, input, integral);
+                    var integralBranch = Add(address, OpCode.ConditionalJump, Imm(address + 1), isIntegral);
+                    Add(address, OpCode.Subtract, new Register(null, "V0"), input, integral).FloatingArithmeticWidth = single ? 32 : 64;
+                    var fractionBranch = Add(address, OpCode.Jump, Imm(address + 2));
+                    var signBits = new Register(null, "MODF_SIGN_BITS");
+                    var integralLabel = Add(address + 1, OpCode.BitCast, signBits, integer, input, scalar);
+                    Add(address + 1, OpCode.And, signBits, signBits, Imm(single ? 0x80000000L : long.MinValue));
+                    Add(address + 1, OpCode.BitCast, new Register(null, "V0"), scalar, signBits, integer);
+                    var fractionJoin = Add(address + 2, OpCode.Nop);
+                    integralBranch.SetOperand(0, integralLabel);
+                    fractionBranch.SetOperand(0, fractionJoin);
+                    // The ABI result updates the low S/D view consumed by STR Q too.
+                    // Unlike an architectural scalar write, a libm return does not
+                    // prove that the remainder of Q0 is zero.
+                    CaptureFloatingAliases(truncateCall, 0, scalar);
                     break;
                 }
 
@@ -2536,6 +2645,30 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
         add(address, OpCode.Move, [new Register(null, scalar.Name + "_H"), new Immediate(0)]);
     }
 
+    private static bool IsExtendedAddSubtractEncoding(Arm64Instruction instruction, MethodAnalysisContext context)
+        => TryReadNativeWord(instruction, context, out var word)
+            ? (word & 0x1FE00000U) == 0x0B200000U
+            : instruction.FinalOpExtendType != Arm64ExtendType.NONE;
+
+    // The outlined inliner strips the callee's fixed frame and rebases its accesses;
+    // it does not save/restore an explicit SP value. Register-based SP assignments
+    // (including a frame-pointer restore) and WSP truncation cannot cross that boundary.
+    // Keep the original call until the inliner models a separate callee SP lifetime.
+    internal static bool HasUnmodeledInlineStackPointerWrite(Arm64Instruction instruction, MethodAnalysisContext context)
+    {
+        if (instruction.Mnemonic == Arm64Mnemonic.MOV
+            && TryReadNativeWord(instruction, context, out var moveEncoding)
+            && (moveEncoding & 0x7FFFFC00U) == 0x11000000U && (moveEncoding & 31) == 31)
+            return (moveEncoding & 0x80000000U) == 0 || ((moveEncoding >> 5) & 31) != 31;
+
+        if (instruction.Mnemonic is not (Arm64Mnemonic.ADD or Arm64Mnemonic.SUB)
+            || !IsReg31(instruction.Op0Reg)
+            || instruction.Op2Kind != Arm64OperandKind.Immediate && !IsExtendedAddSubtractEncoding(instruction, context))
+            return false;
+        return instruction.Op0Reg != Arm64Register.X31 || instruction.Op1Reg != Arm64Register.X31
+            || instruction.Op2Kind != Arm64OperandKind.Immediate;
+    }
+
     /// <summary>
     /// A <c>bl</c> to an address that is no managed method, no import and no runtime helper is a piece of the caller
     /// the compiler outlined (a cold path, a merged tail). Its instructions are lifted here in the caller's place:
@@ -2614,6 +2747,11 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             body = scanned.Take(end + 1).ToList();
         }
         catch (System.Exception e) { if (trace) Logging.Logger.VerboseNewline($"outlined 0x{target:X}: {e.Message}", "Outline"); return false; }
+        if (body.Any(insn => HasUnmodeledInlineStackPointerWrite(insn, context)))
+        {
+            if (trace) Logging.Logger.VerboseNewline($"outlined 0x{target:X}: SP assignment needs a separate callee stack lifetime", "Outline");
+            return false;
+        }
         // what the caller itself calls directly is managed-side by definition (throw wrappers, barriers)
         var callerTargets = new HashSet<ulong>();
         foreach (var insn in callerBody)

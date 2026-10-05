@@ -47,6 +47,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     /// This is evidence for EH recovery, not a claim that CIL exception handlers have been reconstructed.</summary>
     public ElfUnwindIndex.Frame? NativeUnwindInfo;
     public string? NativeUnwindIssue;
+    internal NativeExceptionFlow? NativeExceptionFlow { get; set; }
 
     /// <summary>
     /// The first-stage-analyzed Instruction-Set-Independent Language Instructions.
@@ -378,6 +379,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         if (Environment.GetEnvironmentVariable("CPP2IL_PRESERVE_INSTRUCTION_EVIDENCE") == "1")
             InstructionEvidence = new(ConvertedIsil, RawBytes.ToArray());
+        ManagedCatchRecovery.Prepare(this);
         ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil);
 
         // Exception landing pads are only entered by the unwinder, so nothing in the graph reaches them. IL has no
@@ -446,6 +448,26 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         Simplifier.Simplify(this);
         Analysis.LocalVariables.Watch(this, "Simplifier.Simplify");
 
+        RunPostSsaAnalysis();
+
+        if (DumpMethod != 0 && DumpMethod >= UnderlyingPointer && DumpMethod < UnderlyingPointer + (ulong)RawBytes.Length)
+        {
+            foreach (var block in ControlFlowGraph!.Blocks)
+            {
+                Logger.VerboseNewline($"block {block.ID} type={block.BlockType} succ=[{string.Join(",", block.Successors.Select(b => b.ID))}]", "Dump");
+                foreach (var instruction in block.Instructions)
+                    Logger.VerboseNewline($"    {instruction}", "Dump");
+            }
+        }
+
+        if (UntypedArgCensus)
+            ReportUntypedCallArguments();
+    }
+
+    // Keep the production tail callable as one unit: native fallback must run outside
+    // every managed fixed point, after the last producer and dead-code cleanup.
+    internal void RunPostSsaAnalysis()
+    {
         Analysis.Pipeline.PassManager.Run(this, "post-ssa", PostSsaPasses.Value);
 
         // Near-last, as it depends on the final block layout
@@ -484,18 +506,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LocalVariables.RemoveUnused(this);
         Analysis.LocalVariables.Watch(this, "LocalVariables.RemoveUnused");
 
-        if (DumpMethod != 0 && DumpMethod >= UnderlyingPointer && DumpMethod < UnderlyingPointer + (ulong)RawBytes.Length)
-        {
-            foreach (var block in ControlFlowGraph!.Blocks)
-            {
-                Logger.VerboseNewline($"block {block.ID} type={block.BlockType} succ=[{string.Join(",", block.Successors.Select(b => b.ID))}]", "Dump");
-                foreach (var instruction in block.Instructions)
-                    Logger.VerboseNewline($"    {instruction}", "Dump");
-            }
-        }
-
-        if (UntypedArgCensus)
-            ReportUntypedCallArguments();
+        InstructionEvidence?.BeginStage(ControlFlowGraph!, "final-native-address-types");
+        try { LateNativeAddressTyping.Run(this); }
+        finally { InstructionEvidence?.EndStage(); }
+        Analysis.LocalVariables.Watch(this, "LateNativeAddressTyping.Run");
     }
 
     private static readonly bool UntypedArgCensus = System.Environment.GetEnvironmentVariable("CPP2IL_UNTYPED_ARG_CENSUS") == "1";
@@ -594,6 +608,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         const Analysis.Pipeline.AnalysisPhase P = Analysis.Pipeline.AnalysisPhase.Ssa;
         var passes = new System.Collections.Generic.List<Analysis.Pipeline.IAnalysisPass>
         {
+            Analysis.Pipeline.DelegatePass.Of("FiniteIntegerBranchRecovery.Run", P, m => FiniteIntegerBranchRecovery.Run(m)),
             Analysis.Pipeline.DelegatePass.Of("PhiEdgeConstantRecovery.Run", P, m => PhiEdgeConstantRecovery.Run(m)),
             Analysis.Pipeline.DelegatePass.Of("EarlyCallRecovery.CaptureNativeEvidence", P, m => EarlyCallRecovery.CaptureNativeEvidence(m)),
             Analysis.Pipeline.DelegatePass.Of("UnusedReceiverRecovery.Run", P, m => UnusedReceiverRecovery.Run(m)),
@@ -638,6 +653,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             // must not change the meaning of a previously computed interior pointer.
             Analysis.Pipeline.DelegatePass.Of("CheckedArrayAccessRecovery.Run(early)", P, m => CheckedArrayAccessRecovery.Run(m)),
             Analysis.Pipeline.DelegatePass.Of("AggregateArrayLoadRecovery.Run", P, m => AggregateArrayLoadRecovery.Run(m)),
+            Analysis.Pipeline.DelegatePass.Of("GenericArrayDefaultStoreRecovery.Run", P, m => GenericArrayDefaultStoreRecovery.Run(m)),
             // Packed/zero stores can span multiple fields. Prove their metadata region while
             // native bounds checks still exist, before element recovery consumes those guards.
             Analysis.Pipeline.DelegatePass.Of("ArrayFieldStoreRecovery.Run(early)", P, m => ArrayFieldStoreRecovery.Run(m)),
@@ -710,6 +726,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             m => IntegerAggregateWordArgumentRecovery.Run(m)));
         passes.Add(Analysis.Pipeline.DelegatePass.Of("IntegerPairArgumentRecovery.LowerPacks", P, m => IntegerPairArgumentRecovery.LowerPacks(m)));
         passes.Add(Analysis.Pipeline.DelegatePass.Of("HfaValueRecovery.Run", P, m => HfaValueRecovery.Run(m)));
+        passes.Add(Analysis.Pipeline.DelegatePass.Of("ScalarFloatAggregateRecovery.Run", P, m => ScalarFloatAggregateRecovery.Run(m)));
         passes.Add(Analysis.Pipeline.DelegatePass.Of("PackedFloatSnapshotRecovery.Run", P, m => PackedFloatSnapshotRecovery.Run(m)));
         passes.Add(Analysis.Pipeline.DelegatePass.Of("AggregateLaneStoreRecovery.Run", P, m => AggregateLaneStoreRecovery.Run(m)));
         passes.Add(Analysis.Pipeline.DelegatePass.Of("AggregateArrayStoreRecovery.Run", P, m => AggregateArrayStoreRecovery.Run(m)));

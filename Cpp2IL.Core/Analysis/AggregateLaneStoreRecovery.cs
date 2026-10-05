@@ -47,7 +47,7 @@ internal static class AggregateLaneStoreRecovery
                 if (candidate == null || candidate is LocalVariable typed && typed.Type?.FullName != piece.Value.Type?.FullName
                     || source != null && !ReferenceEquals(source, piece.Value) || destination != null && !destination.Equals(candidate)) break;
                 source = piece.Value;destination = candidate;
-                size = TypeSizes.UnboxedSize(source.Type!, method.AppContext.Binary.PointerSizeBytes);
+                size = NativeGenericValueSize.Get(method, source.Type!, method.AppContext.Binary.PointerSizeBytes);
                 if (piece.Offset < 0 || piece.Offset > size - piece.Width
                     || covered.Any(p => p.Key < piece.Offset + piece.Width && piece.Offset < p.Key + p.Value)) break;
                 covered[piece.Offset] = piece.Width;stores.Add(store);

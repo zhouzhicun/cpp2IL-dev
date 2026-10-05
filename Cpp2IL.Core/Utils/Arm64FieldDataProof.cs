@@ -13,13 +13,13 @@ internal static class Arm64FieldDataProof
     internal static NativeHelperSummary? Find(ApplicationAnalysisContext app, ulong address)
         => Describe(address, RuntimeLayoutContract.Get(app), at => Read(app, at));
 
-    private static IReadOnlyList<Arm64Instruction> Read(ApplicationAnalysisContext app, ulong at)
+    internal static IReadOnlyList<Arm64Instruction> Read(ApplicationAnalysisContext app, ulong at)
     {
         var binary = app.Binary;
         if (binary.PointerSizeBytes != 8 || !binary.IsLittleEndian) return [];
         var boundary = Arm64FunctionBoundaryProber.GetOrCreate(app).Probe(at);
         if (boundary.UnwindIssue != null || boundary.Unwind is not { ExceptionDataIssue: null, ActionDataIssue: null } frame
-            || frame.Start != at || frame.End <= at || frame.End - at > 32
+            || frame.Start != at || frame.End <= at || frame.End - at > 40
             || frame.CallSites.Any(s => s.LandingPad != 0)
             || !binary.TryMapVirtualAddressToRaw(at, out var raw) || raw < 0 || raw > binary.RawLength
             || (ulong)(binary.RawLength - raw) < frame.End - at) return [];

@@ -8,7 +8,13 @@ internal static class NativeExceptionDiagnostics
     // Ordinary CFG reachability is not exception reachability. Keep the native contract
     // visible even if the working graph has already discarded every landing-pad block.
     internal static string? Describe(MethodAnalysisContext method)
-        => Describe(method.UnderlyingPointer, method.NativeUnwindInfo, method.NativeUnwindIssue);
+    {
+        var diagnostic = Describe(method.UnderlyingPointer, method.NativeExceptionFlow?.Frame ?? method.NativeUnwindInfo,
+            method.NativeExceptionFlow?.UnwindIssue ?? method.NativeUnwindIssue);
+        if (diagnostic != null && method.NativeExceptionFlow?.Regions is { IsComplete: false } graph)
+            diagnostic += "; exception control flow unresolved: " + string.Join("; ", graph.Issues.Take(4));
+        return diagnostic;
+    }
 
     internal static string? Describe(ulong method, ElfUnwindIndex.Frame? frame, string? unwindIssue)
     {

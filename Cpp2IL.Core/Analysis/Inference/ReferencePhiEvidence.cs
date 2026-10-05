@@ -46,7 +46,13 @@ internal static class ReferencePhiEvidence
             {
                 // A consumer guess for an unresolved memory read is not a producer.
                 // Exact metadata producers supersede an older provisional local type.
-                var type = definition == null ? local.Type : producedType(definition) ?? local.Type;
+                var produced = definition == null ? null : producedType(definition);
+                // This collection runs before the current solve retracts obsolete
+                // use bounds. A previous branch-local consumer guess is not an
+                // independent leaf and must never be promoted to an exact phi fact.
+                var inferredOnly = local.ReferenceTypeResolution is { } resolution
+                    && !resolution.Evidence.Any(e => e.Priority >= ReferenceTypeConstraints.Producer);
+                var type = produced ?? (inferredOnly ? local.ReferenceTypeSeed : local.Type);
                 if (body is { Count: > 1 } || local.ReferenceTypeResolution?.PendingSource == true
                     || !ReferenceTypeConstraints.IsReference(type)) node.Unknown = true;
                 else node.Types.Add(type!);

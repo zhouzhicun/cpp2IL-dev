@@ -18,6 +18,7 @@ internal sealed class Arm64CallPreanalysis
         public bool IsMetadataTarget { get; init; }
         public bool ResultIsArrayClassArgument { get; init; }
         public NativeHelperSummary? HelperSummary { get; init; }
+        public Arm64ManagedThunkResolver.Proof? ManagedThunk { get; init; }
         public NativeCallPrototype? Prototype => HelperSummary?.Prototype ?? NativeCallPrototype.Find(Target.ImportName);
     }
 
@@ -32,11 +33,15 @@ internal sealed class Arm64CallPreanalysis
         {
             IReadOnlyList<MethodAnalysisContext> methods = target.Address is { } address && app.MethodsByAddress.TryGetValue(address, out var candidates)
                 ? candidates.ToArray() : Array.Empty<MethodAnalysisContext>();
+            var thunk = methods.Count == 0 && target.ImportName == null && target.Address is { } thunkAddress
+                ? Arm64ManagedThunkResolver.Find(app, thunkAddress) : null;
+            if (thunk != null) methods = [thunk.Method];
             if (methods.Count == 0 && target.ImportName == null && target.Address is { } cloneAddress
                 && Arm64ManagedCloneCatalog.Find(app, cloneAddress) is { } cloneMethod)
                 methods = [cloneMethod];
             result.Calls[site] = new CallSite(target, methods)
             {
+                ManagedThunk = thunk,
                 HelperSummary = methods.Count == 0 && target.Address is { } native && NativeCallPrototype.Find(target.ImportName) == null
                     ? Arm64NativeHelperSummary.Find(app, native) : null,
                 ResultIsArrayClassArgument = methods.Count == 0 && NativeArrayAllocation.IsAllocator(app, target.Address, target.ImportName)

@@ -40,10 +40,15 @@ internal sealed class StructFieldReadDetector(MatchContext context)
             if (source == null)
             {
                 source = origin.Field;
-                size = TypeSizes.UnboxedSize(source.Field.FieldType, context.Method.AppContext.Binary.PointerSizeBytes);
-                if (size is <= 0 or > 4096 || ScalarMemoryRecovery.IsScalar(source.Field.FieldType)
-                    || source.Field.FieldType.HasAnyGenericParameters()) return null;
+                size = NativeGenericValueSize.Get(context.Method, source.Field.FieldType, context.Method.AppContext.Binary.PointerSizeBytes);
+                if (size is <= 0 or > 4096 || ScalarMemoryRecovery.IsScalar(source.Field.FieldType)) return null;
             }
+            if (source.Field.FieldType.HasAnyGenericParameters() && read.NativeMemoryAccess == null
+                && (read.NativeMemoryLane is not { Ordered: false, Offset: >= 0, TransferByteCount: > 0 } nativeLane
+                    || nativeLane.ByteCount != read.MemoryAccessSize
+                    || nativeLane.Offset > nativeLane.TransferByteCount - nativeLane.ByteCount
+                    || origin.Offset < nativeLane.Offset
+                    || origin.Offset - nativeLane.Offset > size - nativeLane.TransferByteCount)) return null;
             if (!ReferenceEquals(source.Local, origin.Field.Local) || !ReferenceEquals(source.Field, origin.Field.Field)
                 || source.Offset != origin.Field.Offset || origin.Offset < 0 || read.MemoryAccessSize > size - origin.Offset
                 || ReferenceEquals(lane, source.Local)
@@ -65,6 +70,16 @@ internal sealed class StructFieldReadDetector(MatchContext context)
         if (operand is MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0 } memory
             && owner.Type is { IsValueType: false } ownerType && ownerType is not WrappedTypeAnalysisContext)
         {
+            if (ownerType.HasAnyGenericParameters())
+            {
+                if (NativeGenericFieldLayout.Get(context.Method, ownerType) is not { } nativeLayout) return null;
+                var containingNative = nativeLayout.Where(f => memory.Addend >= f.Offset && memory.Addend - f.Offset < f.Size).ToArray();
+                if (containingNative is not [var genericPart]
+                    || NativeGenericValueSize.Get(context.Method, genericPart.Field.FieldType, 8) != genericPart.Size
+                    || ScalarMemoryRecovery.IsScalar(genericPart.Field.FieldType)) return null;
+                var genericRoot = new FieldReference(genericPart.Field, owner, (int)genericPart.Offset);
+                return Canonical(genericRoot, use) is { } nativeField ? (nativeField, memory.Addend - genericPart.Offset) : null;
+            }
             var layout = TypeMemoryLayoutIndex.GetOrCreate(context.Method.AppContext)
                 .GetLayout(ownerType, context.Method.AppContext.Binary.PointerSizeBytes);
             if (layout.IsVariableSize || layout.InstanceFields.Any(f => f.Offset is null or < 0 || f.Size is null or <= 0)) return null;
@@ -85,8 +100,8 @@ internal sealed class StructFieldReadDetector(MatchContext context)
         {
             if (!ValidField(field) || context.Definitions.TryGetValue(field.Local, out var definition)
                 && !context.Dominates(definition, use)) return null;
-            if (field.Field.FieldType.IsValueType && !ScalarMemoryRecovery.IsScalar(field.Field.FieldType)
-                && TypeSizes.UnboxedSize(field.Field.FieldType, context.Method.AppContext.Binary.PointerSizeBytes) > 0)
+            if (!ScalarMemoryRecovery.IsScalar(field.Field.FieldType)
+                && NativeGenericValueSize.Get(context.Method, field.Field.FieldType, context.Method.AppContext.Binary.PointerSizeBytes) > 0)
                 candidate = Canonical(field, use) is { } canonical ? (canonical, offset) : candidate;
             offset += field.Offset;
             if (field.Local.Type is not ByRefTypeAnalysisContext || context.MultiplyDefined.Contains(field.Local)
@@ -120,9 +135,11 @@ internal sealed class StructFieldReadDetector(MatchContext context)
             .OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>().ToHashSet();
         var owner = field.Local.Type;
         if (owner is ByRefTypeAnalysisContext byRef) owner = byRef.ElementType;
-        if (owner == null || owner.HasAnyGenericParameters() || field.Field.IsStatic
+        if (owner == null || field.Field.IsStatic
             || owner is PointerTypeAnalysisContext || context.MultiplyDefined.Contains(field.Local)
             || FrameSlots.OffsetOf(field.Local) != null || _addressedLocals.Contains(field.Local)) return false;
+        if (owner.HasAnyGenericParameters())
+            return NativeGenericFieldLayout.Get(context.Method, owner)?.Any(f => ReferenceEquals(f.Field, field.Field) && f.Offset == field.Offset) == true;
         var layout = GenericInstanceFieldLayout.Layout(owner, context.Method.AppContext.Binary.PointerSizeBytes).ToArray();
         return layout.Any(f => ReferenceEquals(f.Field, field.Field) && f.Offset == field.Offset);
     }

@@ -223,6 +223,7 @@ public sealed class Arm64FunctionBoundaryProber
         var unwind = ElfUnwindIndex.GetOrCreate(_appContext);
         var instructionCache = new Dictionary<ulong, Arm64Instruction?>();
         var endCache = new Dictionary<ulong, ulong?>();
+        var frameCache = new Dictionary<ulong, ElfUnwindIndex.Frame?>();
         var exports = binary.GetExportedFunctions().GroupBy(kv => kv.Value)
             .ToDictionary(g => g.Key, g => g.Select(kv => kv.Key).ToArray());
         bool TerminalContract(ulong address)
@@ -231,7 +232,8 @@ public sealed class Arm64FunctionBoundaryProber
                 or "__stack_chk_fail" or "__cxa_throw" or "__cxa_rethrow" or "_Unwind_Resume"
                 or "__assert_fail" or "__assert2" or "__fortify_fatal" or "_ZSt9terminatev";
             return exports.TryGetValue(address, out var names) && names.Any(Known)
-                || Known(Arm64ImportResolver.GetImportName(_appContext, address));
+                || Known(Arm64ImportResolver.GetImportName(_appContext, address))
+                || Arm64UnwindResumeProof.IsResume(_appContext, address);
         }
         Arm64Instruction? Read(ulong address)
         {
@@ -255,16 +257,34 @@ public sealed class Arm64FunctionBoundaryProber
             // Do not call Probe/NextKnownStartAfter here: their reachability depends on the set being built.
             var next = _appContext.GetAddressOfNextFunctionStart(entry);
             var frame = unwind.Select(entry, next, out var issue);
+            frameCache[entry] = issue == null ? frame : null;
             // An ambiguous/interior FDE cannot authorize borrowing another function's instructions.
-            ulong? end = issue != null ? null : frame?.End ?? (next > entry ? next : null);
+            ulong? end = issue != null || frame is { ExceptionDataIssue: not null } or { ActionDataIssue: not null }
+                ? null : frame?.End ?? (next > entry ? next : null);
             if (end - entry > MaxProbeBytes) end = null;
             endCache[entry] = end;
             return end;
         }
-        var proof = new Arm64NoReturnProof(Read, End, TerminalContract);
+        IReadOnlyList<ElfUnwindIndex.CallSite>? Regions(ulong entry)
+        {
+            if (End(entry) == null || !frameCache.TryGetValue(entry, out var frame) || frame == null) return null;
+            if (frame.CallSites.Any(s => s.LandingPad != 0))
+            {
+                if (frame.Personality is not { Issue: null } personality || binary is not LibCpp2IL.Elf.ElfFile elf) return null;
+                var name = binary.TryGetExportedFunctionName(personality.Address, out var exported) ? exported
+                    : Arm64ImportResolver.GetImportName(_appContext, personality.Address)
+                        ?? elf.GetImportNameForGotEntry(personality.IndirectSlot);
+                if (name != "__gxx_personality_v0") return null;
+            }
+            return frame.CallSites;
+        }
+        var proof = new Arm64NoReturnProof(Read, End, TerminalContract, exceptionRegions: Regions);
         var candidates = counts.Where(kv => kv.Value >= NoReturnMinimumSites).Select(kv => kv.Key).Order().ToArray();
         var result = candidates.Where(proof.Proves).ToHashSet();
-        Logger.VerboseNewline($"Proved {result.Count} noreturn targets from {candidates.Length} trailing-call candidates; unproved calls retain fall-through", "Arm64Probe");
+        var wrappers = new Arm64NoReturnProof(Read, End, TerminalContract, 512, Regions)
+            .ProveSmallWrappers(unwind.Frames).ToArray();
+        result.UnionWith(wrappers);
+        Logger.VerboseNewline($"Proved {result.Count} noreturn targets from {candidates.Length} trailing-call candidates and {wrappers.Length} complete short FDE wrappers; normal and exception exits checked", "Arm64Probe");
         return result;
     }
 

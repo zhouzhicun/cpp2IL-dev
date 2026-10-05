@@ -228,6 +228,24 @@ public class ReferenceTypeConstraintTests
         Assert.That(copy.Type, Is.SameAs(actual));
     }
 
+    [TestCase(false)] [TestCase(true)]
+    public void ReleasedConstraintCannotNarrowSignatureThroughBranchTemporary(bool receiver)
+    {
+        var actual = Type("OneBranchOnly");
+        var parameter = L("parameter", _app.SystemTypes.SystemObjectType);
+        parameter.IsThis = receiver; parameter.ParameterIndex = receiver ? -1 : 0;
+        var narrowed = L("narrowed", actual);
+        var unrelated = L("unrelated", _app.SystemTypes.SystemObjectType);
+        var flow = Flow(new(0, OpCode.Move, narrowed, parameter), new(1, OpCode.Move, unrelated, parameter), new(2, OpCode.Return));
+        flow.ParameterLocals = [parameter];
+        // After non-SSA cleanup the old group can be gone; signature identity is independent evidence.
+        parameter.ReferenceTypeResolution = null;
+        LocalVariables.PropagateTypes(flow);
+        Assert.That(parameter.Type, Is.SameAs(_app.SystemTypes.SystemObjectType));
+        Assert.That(unrelated.Type, Is.SameAs(_app.SystemTypes.SystemObjectType));
+        Assert.That(narrowed.Type, Is.SameAs(actual));
+    }
+
     [Test]
     public void BoxedValueAndCopiesRemainObjectsDespiteReferenceConsumer()
     {

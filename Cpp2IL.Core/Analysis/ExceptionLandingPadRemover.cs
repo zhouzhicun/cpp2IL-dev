@@ -9,28 +9,23 @@ using Disarm;
 namespace Cpp2IL.Core.Analysis;
 
 /// <summary>
-/// Removes C++ exception landing pads (the code IL2CPP emits for try/catch/finally) from the graph.
-///
-/// The unwinder enters a landing pad directly, so nothing branches to it - except the guard IL2CPP places on the
-/// normal path: the "exception pointer" register is zeroed before the try body and tested after it
-/// (<c>cbnz x20, pad</c>), so in straight-line terms the pad hangs off a branch that is never taken. The pads
-/// themselves are recognisable by what they call: <c>__cxa_begin_catch</c>, <c>__cxa_end_catch</c>,
-/// <c>_Unwind_Resume</c> and friends. IL has no handler table to put them on, so the guard edge is cut and the pad
-/// dropped; any EH bookkeeping call left on a reachable path is a no-op for IL and becomes one.
+/// Legacy normal-path projection for ordinary SSA. This is NOT exception-region
+/// identification or proof that a native handler is semantically empty. Native
+/// instructions and the separate NativeExceptionRegionGraph retain the evidence
+/// before this working projection is pruned. Diagnostics remain until the emission
+/// boundary proves complete managed recovery. This heuristic must be replaced by
+/// exception-state-aware projection as the unified model acquires that proof.
 /// </summary>
 public static class ExceptionLandingPadRemover
 {
     private const int MaxLookahead = 4;
     private const int MaxRounds = 6;
 
-    private static readonly HashSet<string> ExceptionRuntimeImports =
-    [
-        "__cxa_begin_catch", "__cxa_end_catch", "__cxa_rethrow", "__cxa_get_exception_ptr",
-        "_Unwind_Resume", "__cxa_call_unexpected", "__gxx_personality_v0", "_ZSt9terminatev", "__clang_call_terminate",
-    ];
-
     public static void Run(MethodAnalysisContext method)
     {
+        // A call to an unwinding/throwing function is not evidence that this caller
+        // owns an exception handler. Preserve ordinary propagation through such callers.
+        if (method.NativeExceptionFlow is { HasLocalHandlers: false }) return;
         var cfg = method.ControlFlowGraph!;
         var appContext = method.AppContext;
 
@@ -149,41 +144,13 @@ public static class ExceptionLandingPadRemover
     /// which is <c>__cxa_begin_catch</c> then <c>std::terminate</c>).
     /// </summary>
     public static bool IsExceptionRuntimeFunction(ApplicationAnalysisContext appContext, ulong address)
-    {
-        if (appContext.GetExtraData<Dictionary<ulong, bool>>("ExceptionRuntimeFunctions") is not { } cache)
-        {
-            cache = new Dictionary<ulong, bool>();
-            appContext.PutExtraData("ExceptionRuntimeFunctions", cache);
-        }
+        => !appContext.MethodsByAddress.ContainsKey(address)
+           && IsBookkeeping(Arm64ExceptionRuntimeProof.Find(appContext, address)?.Operation);
 
-        lock (cache)
-        {
-            if (cache.TryGetValue(address, out var known))
-                return known;
-
-            var result = Compute(appContext, address);
-            cache[address] = result;
-            return result;
-        }
-    }
-
-    private static bool Compute(ApplicationAnalysisContext appContext, ulong address)
-    {
-        if (Arm64ImportResolver.GetImportName(appContext, address) is { } import)
-            return ExceptionRuntimeImports.Contains(import);
-
-        // a local wrapper: every call it makes within its first few instructions is an EH import
-        var (_, callTargets) = appContext.InstructionSet.InspectPotentialThrowHelper(appContext, address);
-        if (callTargets.Count == 0)
-            return false;
-
-        var eh = 0;
-        foreach (var target in callTargets.Take(3))
-        {
-            if (Arm64ImportResolver.GetImportName(appContext, target) is { } name && ExceptionRuntimeImports.Contains(name))
-                eh++;
-        }
-
-        return eh > 0 && eh == callTargets.Take(3).Count();
-    }
+    // A method that throws/rethrows is user-visible control flow, never removable
+    // bookkeeping merely because its callee belongs to the exception runtime.
+    internal static bool IsBookkeeping(NativeExceptionOperation? operation)
+        => operation is NativeExceptionOperation.BeginCatch or NativeExceptionOperation.EndCatch
+            or NativeExceptionOperation.ResumeUnwind or NativeExceptionOperation.Terminate
+            or NativeExceptionOperation.BeginCatchAndTerminate;
 }

@@ -468,6 +468,7 @@ public static class MetadataResolver
                             ?? SharedGenericFieldLayout.NestedField(method, owner, memory.Addend, pointerSize)
                         : NestedStaticValueTypeField(owner, memory.Addend, pointerSize)) is var (containing, containingOffset, sub, subOffset))
                     {
+                        if (!ReferenceFieldTransferFits(sub, instruction, pointerSize)) continue;
                         var holder = new LocalVariable("nested", new Register(null, "NESTED"))
                         {
                             Type = new ByRefTypeAnalysisContext(containing.FieldType)
@@ -494,6 +495,7 @@ public static class MetadataResolver
                 if (genericOwner != null && field is not ConcreteGenericFieldAnalysisContext)
                     field = new ConcreteGenericFieldAnalysisContext(field, genericOwner);
 
+                if (!ReferenceFieldTransferFits(field, instruction, pointerSize)) continue;
                 var resolvedField = new FieldReference(field, local, (int)memory.Addend);
                 instruction.SetOperand(i, NarrowAggregateFieldAccess.Resolve(resolvedField, instruction.MemoryAccessSize, pointerSize, instruction, insertions) ?? resolvedField);
                 changed = true;
@@ -758,12 +760,19 @@ public static class MetadataResolver
     private static MethodAnalysisContext PreferredOf(List<MethodAnalysisContext> candidates) =>
         candidates.FirstOrDefault(c => c.Name.StartsWith("op_")) ?? candidates[0];
 
-    // The receiver ('this') of a call is the first integer-slot argument: operand 1 for CallVoid
-    // (after the target), operand 2 for Call (after the target and the return value).
-    // A value type receiver is passed byref, so it arrives as an AddressOf over the local.
+    private static bool ReferenceFieldTransferFits(FieldAnalysisContext field, Instruction instruction, int pointerSize)
+        => instruction.OpCode != OpCode.Move
+            || !(Inference.ReferenceTypeConstraints.IsReference(field.FieldType)
+                || field.FieldType is GenericParameterTypeAnalysisContext parameter && TypeMemoryLayoutIndex.IsReferenceParameter(parameter))
+            || (instruction.MemoryAccessSize == 0 || instruction.MemoryAccessSize == pointerSize)
+                && (instruction.NativeMemoryAccess == null || instruction.NativeMemoryAccess.ByteCount == pointerSize);
+
     /// <summary>See <see cref="GenericTypePreservation.RefineCalls"/>.</summary>
     public static bool RefineSharedGenericCalls(MethodAnalysisContext method) => GenericTypePreservation.RefineCalls(method);
 
+    // The receiver ('this') of a call is the first integer-slot argument: operand 1 for CallVoid
+    // (after the target), operand 2 for Call (after the target and the return value).
+    // A value type receiver is passed byref, so it arrives as an AddressOf over the local.
     private static LocalVariable? GetReceiver(Instruction call)
     {
         var index = call.OpCode == OpCode.CallVoid ? 1 : 2;

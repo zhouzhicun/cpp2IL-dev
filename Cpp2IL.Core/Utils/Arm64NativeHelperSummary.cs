@@ -9,7 +9,7 @@ using Disarm.InternalDisassembly;
 
 namespace Cpp2IL.Core.Utils;
 
-internal enum NativeHelperKind { Unknown, ArrayElementTypeGuard, AtomicCompareExchange, ReflectionMethodObject, AtomicAcquireRelease, ExceptionRuntime, InstanceFieldAddress }
+internal enum NativeHelperKind { Unknown, ArrayElementTypeGuard, AtomicCompareExchange, ReflectionMethodObject, AtomicAcquireRelease, ExceptionRuntime, InstanceFieldAddress, InstanceFieldWrite }
 internal enum NativeAtomicOrdering { AcquireRelease, SequentiallyConsistent }
 internal sealed record NativeAtomicEffects(int LocationArgument, int ReplacementArgument, int ComparandArgument,
     int AccessBytes, NativeAtomicOrdering Ordering, bool GcWriteBarrier)
@@ -43,6 +43,13 @@ internal static class Arm64NativeHelperSummary
             if (RuntimeLayoutContract.Get(app)?.Offsets.ContainsKey("FieldInfo.offset") == true && body.Count > 0
                 && (body[0].Mnemonic == Arm64Mnemonic.B || body[0].Mnemonic == Arm64Mnemonic.LDR && body[0].MemBase == Arm64Register.X1)
                 && Arm64FieldDataProof.Find(app, a) is { } fieldAddress) return fieldAddress;
+            if (RuntimeLayoutContract.Get(app)?.Offsets.ContainsKey("FieldInfo.offset") == true && body.Count >= 4
+                && body[0].Mnemonic == Arm64Mnemonic.STR && body[0].Op0Reg == Arm64Register.X30
+                && body[1].Mnemonic == Arm64Mnemonic.STP
+                && body[2].Mnemonic == Arm64Mnemonic.MOV && body[2].Op1Reg == Arm64Register.X2
+                && body[3].Mnemonic == Arm64Mnemonic.MOV && body[3].Op1Reg == Arm64Register.W3
+                && Arm64FieldWriteProof.Describe(a, at => Arm64FieldDataProof.Read(app, at), child => Find(app, child),
+                    at => Arm64ImportResolver.GetImportName(app, at)) is { } fieldWrite) return fieldWrite;
             // Cheap native prefix filter before asking for a complete FDE and ABI proof.
             // All other call sites retain their existing analysis cost.
             if (body.Count >= 3 && body[0].Mnemonic == Arm64Mnemonic.STR && body[0].Op0Reg == Arm64Register.X30

@@ -25,6 +25,7 @@ public static class PassManager
 
     public static void Run(MethodAnalysisContext method, string phase, IReadOnlyList<IAnalysisPass> passes)
     {
+        using var iterations = new IterationDiagnostics(method, "pipeline:" + phase, MaxRounds);
         var dirty = AnalysisFacts.All;
         var changedThisRound = new List<string>();
         var round = 0;
@@ -32,6 +33,7 @@ public static class PassManager
 
         for (; round < MaxRounds; round++)
         {
+            iterations.BeginRound();
             var written = AnalysisFacts.None;
             changedThisRound.Clear();
 
@@ -53,8 +55,10 @@ public static class PassManager
                     AnalysisMutation.Capture = [];
                 method.InstructionEvidence?.BeginStage(method.ControlFlowGraph!, phase + ":" + pass.Name);
                 bool reported;
+                var previousStage = IterationDiagnostics.Stage;
+                IterationDiagnostics.Stage = phase + ":" + pass.Name;
                 try { reported = pass.Run(method); }
-                finally { method.InstructionEvidence?.EndStage(); }
+                finally { IterationDiagnostics.Stage = previousStage; method.InstructionEvidence?.EndStage(); }
                 var captured = AnalysisMutation.Capture;
                 AnalysisMutation.Capture = null;
                 LocalVariables.Watch(method, pass.Name);
@@ -75,13 +79,17 @@ public static class PassManager
                 {
                     written |= pass.Writes;
                     changedThisRound.Add(pass.Name);
+                    iterations.Rule(true, pass.Name);
                 }
             }
 
+            iterations.EndRound(written != AnalysisFacts.None);
             if (written == AnalysisFacts.None)
                 break;
             dirty = written;
         }
+
+        if (round >= MaxRounds) iterations.AtExistingCap();
 
         if (Stats)
             Logger.VerboseNewline($"pass stats {method.FullName} [{phase}]: rounds={Math.Min(round + 1, MaxRounds)}{(round >= MaxRounds ? " (cap) still changing: " + string.Join(", ", changedThisRound) : "")}", "Pass");

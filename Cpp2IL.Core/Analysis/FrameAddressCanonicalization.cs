@@ -8,9 +8,10 @@ namespace Cpp2IL.Core.Analysis;
 internal static class FrameAddressCanonicalization
 {
     public static long? Offset(Instruction instruction, IReadOnlyDictionary<string, long> state, Func<Register, long?> slotOffset,
-        int entryAlignment = 1)
+        int entryAlignment = 1, int pointerSize = 8)
     {
-        if (instruction is not { OpCode: OpCode.Add or OpCode.Subtract or OpCode.Or, Operands: [Register, var basis, Immediate displacement] })
+        if (instruction is not { OpCode: OpCode.Add or OpCode.Subtract or OpCode.Or, Operands: [Register, var basis, Immediate displacement] }
+            || !FullWidthArithmetic(instruction, pointerSize))
             return null;
         var offset = basis switch
         {
@@ -23,7 +24,7 @@ internal static class FrameAddressCanonicalization
         {
             // OR may set only bits whose absolute position is known from the frame's
             // alignment. Preserve already-set bits: (base+8)|8 is base+8, not base+16.
-            if (instruction.IntegerArithmeticWidth != 64 || entryAlignment <= 1
+            if (instruction.IntegerArithmeticWidth != pointerSize * 8 || entryAlignment <= 1
                 || (entryAlignment & (entryAlignment - 1)) != 0
                 || displacement.Value < 0 || displacement.Value >= entryAlignment) return null;
             return offset.Value | displacement.Value;
@@ -34,4 +35,20 @@ internal static class FrameAddressCanonicalization
         }
         catch (OverflowException) { return null; }
     }
+
+    // Zero denotes a synthetic, untruncated pointer expression. Explicit native widths
+    // must cover the entire address: W-register arithmetic cannot preserve an ARM64 SP.
+    private static bool FullWidthArithmetic(Instruction instruction, int pointerSize) => pointerSize is 4 or 8
+        && (instruction.IntegerArithmeticWidth == 0 || instruction.IntegerArithmeticWidth == pointerSize * 8)
+        && instruction.FloatingArithmeticWidth == 0 && instruction.NativeSimdOperation == null
+        && instruction.MemoryAccessSize == 0 && instruction.NativeMemoryAccess == null && instruction.NativeMemoryLane == null;
+
+    internal static bool FullWidthMove(Instruction instruction, int pointerSize) => pointerSize is 4 or 8
+        && instruction.OpCode == OpCode.Move
+        && (instruction.IntegerMoveWidth == 0 || instruction.IntegerMoveWidth == pointerSize * 8)
+        && instruction.FloatingMoveWidth == 0 && instruction.SimdMoveWidth == 0 && instruction.IntegerToFloatBitMoveWidth == 0
+        && instruction.AggregateStoreSize == 0 && instruction.NativeSimdOperation == null && instruction.NativeMemoryLane == null
+        && (instruction.MemoryAccessSize == 0 || instruction.MemoryAccessSize == pointerSize)
+        && (instruction.NativeMemoryAccess == null || instruction.NativeMemoryAccess is { Signed: false, Floating: false, Ordered: false } access
+            && access.ByteCount == pointerSize && access.RegisterWidth == pointerSize * 8);
 }

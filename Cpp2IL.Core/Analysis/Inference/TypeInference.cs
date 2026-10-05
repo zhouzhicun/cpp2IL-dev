@@ -5,8 +5,8 @@ namespace Cpp2IL.Core.Analysis.Inference;
 
 /// <summary>
 /// The type inference driver: builds the shared facts once, then applies every inferrer to every instruction, in
-/// declared order, and repeats while anything changes. Inferrers are disjoint by instruction shape and monotonic, so
-/// the fixed point exists and the order only decides which rule gets to a local first.
+/// declared order, and repeats while anything changes. Convergence must be observed; overlapping producer and
+/// consumer rules can otherwise oscillate or report a change without changing the semantic type.
 /// </summary>
 public static class TypeInference
 {
@@ -19,14 +19,16 @@ public static class TypeInference
         new ArithmeticResultInferrer(),
     ];
 
-    private const int MaxRounds = 16;
+    private static readonly int MaxRounds = IterationDiagnostics.Limit("CPP2IL_TYPE_INFERENCE_ROUNDS", 16);
 
     public static bool RunOnce(MethodAnalysisContext method)
     {
         // A narrowed frame read must select its metadata leaf before the transfer
         // inferrer can spread the enclosing aggregate through copies and phi inputs.
-        var changed = FrameScalarLoadRecovery.Run(method);
-        changed |= NativeIntegerLoadRecovery.Run(method);
+        static bool Observe(bool changed, string rule) { if (changed) IterationDiagnostics.Changed(rule); return changed; }
+        var changed = Observe(FrameScalarLoadRecovery.Run(method), "FrameScalarLoadRecovery");
+        changed |= Observe(NativeIntegerLoadRecovery.Run(method), "NativeIntegerLoadRecovery");
+        changed |= Observe(ConstantPhiIntegerRecovery.Run(method), "ConstantPhiIntegerRecovery");
         var context = InferenceContext.Build(method);
         LocalVariables.DereferencedLocals = context.Dereferenced;
 
@@ -36,18 +38,27 @@ public static class TypeInference
                 var before = LocalVariables.TracingTypeChanges(method) ? instruction.ToString() : null;
                 var inferred = inferrer.Infer(instruction, context);
                 changed |= inferred;
+                if (inferred) IterationDiagnostics.Changed(inferrer.Name);
                 if (inferred && before != null) LocalVariables.TraceTypeChange(method, inferrer.Name, before, instruction);
             }
-        changed |= NativeFloatBitRecovery.Run(method);
-        changed |= NativeWordResultTyping.Run(method);
+        changed |= Observe(NativeFloatBitRecovery.Run(method), "NativeFloatBitRecovery");
+        changed |= Observe(NativeWordResultTyping.Run(method), "NativeWordResultTyping");
         return changed;
     }
 
     public static bool Run(MethodAnalysisContext method)
     {
         var changed = false;
-        for (var i = 0; i < MaxRounds && RunOnce(method); i++)
-            changed = true;
+        using var iterations = new IterationDiagnostics(method, "type-inference", MaxRounds);
+        var again = true;
+        for (var i = 0; i < MaxRounds && again; i++)
+        {
+            iterations.BeginRound();
+            again = RunOnce(method);
+            changed |= again;
+            iterations.EndRound(again);
+        }
+        if (again) iterations.AtExistingCap();
         return changed;
     }
 }

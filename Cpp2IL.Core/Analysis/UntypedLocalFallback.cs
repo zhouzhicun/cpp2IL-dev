@@ -106,14 +106,6 @@ public static class UntypedLocalFallback
                 if (local.Type != null || defs.Count == 0)
                     continue;
 
-                // Only after metadata/field recovery: a surviving byte-address calculation must not fall back to
-                // object, but assigning IntPtr earlier would hide opportunities to recognize fields/array elements.
-                if (defs.Count == 1 && Inference.PointerArithmeticInferrer.Infer(defs[0], method))
-                {
-                    changed = true;
-                    continue;
-                }
-
                 if (defs.All(d => IsBooleanDefinition(d, booleanType)))
                 {
                     local.Type = booleanType;
@@ -183,7 +175,9 @@ public static class UntypedLocalFallback
 
     private static bool IsIntegral(string fullName, out bool wide)
     {
-        wide = fullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr";
+        // Native-sized pointers are addresses, not evidence for an Int64 temporary.
+        // Their copies/arithmetic are handled after managed recovery has finished.
+        wide = fullName is "System.Int64" or "System.UInt64";
         return wide || fullName is "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Char";
     }
 

@@ -164,6 +164,13 @@ internal static class AggregateArrayStoreRecovery
     internal static ArrayAccess? TryAccess(MemoryOperand rawMemory, LocalVariable value, long size, Instruction store, MatchContext context)
     {
         var pointerSize = context.Method.AppContext.Binary.PointerSizeBytes;
+        if (value.Type is { } genericValue && genericValue.HasAnyGenericParameters())
+        {
+            if (NativeGenericValueSize.Get(context.Method, genericValue, pointerSize) != size || size <= 0
+                || GenericRegion(rawMemory, checked((int)size), store, context) is not { Offset: 0 } region
+                || !Inference.ReferenceTypeConstraints.Same(genericValue, region.Element)) return null;
+            return region.Access;
+        }
         if (value.Type is not { IsValueType: true } valueType
             || ArrayAddress(rawMemory, store, pointerSize * 8, context) is not { Base: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array } memory
             || valueType.FullName != arrayType.ElementType.FullName || memory.Addend != 4L * pointerSize
@@ -190,6 +197,7 @@ internal static class AggregateArrayStoreRecovery
     internal static (ArrayAccess Access, TypeAnalysisContext Element, long Offset)? CheckedRegion(
         MemoryOperand rawMemory, int width, Instruction store, MatchContext context)
     {
+        if (GenericRegion(rawMemory, width, store, context) is { } generic) return generic;
         var pointerSize = context.Method.AppContext.Binary.PointerSizeBytes;
         const string probeKey = "aggregate-constant-region-detector";
         if (!context.Scratch.TryGetValue(probeKey, out var detector))
@@ -208,6 +216,34 @@ internal static class AggregateArrayStoreRecovery
             || Index(memory, store, size, pointerSize * 8, context) is not { } index
             || !ArrayElementAddressRecovery.CheckedElementStore(store, array, index, context)) return null;
         return (new ArrayAccess(array, index), element, offset);
+    }
+
+    // This returns transient lane provenance only. A consumer must prove exact
+    // coverage of the registered native value extent before emitting ldelem/stobj T.
+    private static (ArrayAccess Access, TypeAnalysisContext Element, long Offset)? GenericRegion(
+        MemoryOperand memory, int width, Instruction access, MatchContext context)
+    {
+        var pointerSize = context.Method.AppContext.Binary.PointerSizeBytes;
+        if (width <= 0 || pointerSize != 8
+            || context.Method.GenericParameters.Count == 0 && context.Method.DeclaringType?.GenericParameters.Count is not > 0
+            || ArrayAddress(memory, access, pointerSize * 8, context) is not
+                { Base: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array } resolved
+            || !arrayType.ElementType.HasAnyGenericParameters()
+            || NativeGenericValueSize.Get(context.Method, arrayType.ElementType, pointerSize) is not (> 0 and var size))
+            return null;
+        var proof = ArrayElementAddressRecovery.CheckedMemoryAccess(access, resolved, context, true);
+        if (proof == null && resolved.Addend >= 4L * pointerSize && resolved.Addend < 4L * pointerSize + size
+            && Index(resolved, access, size, pointerSize * 8, context) is { } checkedIndex
+            && ArrayElementAddressRecovery.CheckedElementStore(access, array, checkedIndex, context))
+            proof = ArrayElementAddressRecovery.CheckedMemoryAccess(access,
+                new MemoryOperand(array, checkedIndex, resolved.Addend, (int)size), context, true);
+        if (proof is not { } canonical) return null;
+        var displacement = canonical.Addend - 4L * pointerSize;
+        if (displacement < 0) return null;
+        IOperand index = canonical.Index ?? new Immediate(displacement / size);
+        var offset = canonical.Index == null ? displacement % size : displacement;
+        return offset >= 0 && offset <= size - width
+            ? (new ArrayAccess(array, index), arrayType.ElementType, offset) : null;
     }
 
     internal static MemoryOperand? ArrayAddress(MemoryOperand memory, Instruction store, int width, MatchContext context)

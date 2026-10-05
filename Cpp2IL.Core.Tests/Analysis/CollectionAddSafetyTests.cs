@@ -18,6 +18,7 @@ public class CollectionAddSafetyTests
     [TestCase("unproved_version", false)] [TestCase("wrong_increment", false)]
     [TestCase("version_before_exception_edge", false)] [TestCase("version_observer", false)]
     [TestCase("unknown_version_input", false)] [TestCase("missing_version", false)]
+    [TestCase("native_exception_region", false)]
     public void OnlyDeleteAddBranchesWhenTheirValueAndVersionEffectArePreserved(string scenario, bool recover)
     {
         var integer = _app.SystemTypes.SystemInt32Type;
@@ -67,6 +68,8 @@ public class CollectionAddSafetyTests
         if (scenario == "missing_version") { guard.Instructions.Remove(addVersion);guard.Instructions.Remove(storeVersion); }
         for (var i = 0; i < cfg.Blocks.Count; i++) { cfg.Blocks[i].ID = i;cfg.Blocks[i].CalculateBlockType(); }
         method.ControlFlowGraph = cfg;method.Locals = [list, item, other, items, bump, next, check];method.ParameterLocals = [list, item];method.AnalysisWarnings = [];
+        if (scenario == "native_exception_region") method.NativeUnwindInfo = new Cpp2IL.Core.Utils.ElfUnwindIndex.Frame(
+            0,0x1000,0x1100,0x2000,[new(0x1020,0x1024,0x1080,0)],null);
         CollectionIdiomRecovery.Run(method);
         Assert.That(cfg.Instructions.Any(i => i.IsCall && i.Operands[0] is MethodAnalysisContext { Name: "Add" }), Is.EqualTo(recover));
         if (recover)

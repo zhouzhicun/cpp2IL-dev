@@ -26,6 +26,14 @@ public static class CollectionIdiomRecovery
 
     public static void Run(MethodAnalysisContext method)
     {
+        // This presentation pass replaces whole diamonds and invents calls for
+        // inlined field reads. Until it can prove equivalent exception regions
+        // for every consumed instruction, retain the native-backed operations
+        // in methods with handlers. A late rewrite must not erase the evidence
+        // needed to emit catch/finally or move a throwing operation across them.
+        if (method.NativeUnwindIssue != null || method.NativeUnwindInfo is { } unwind
+            && (unwind.ExceptionDataIssue != null || unwind.ActionDataIssue != null
+                || unwind.CallSites.Any(s => s.LandingPad != 0))) return;
         var cfg = method.ControlFlowGraph!;
         var index = MetadataQueryIndex.GetOrCreate(method.AppContext);
 
@@ -336,7 +344,7 @@ public static class CollectionIdiomRecovery
 
                     var count = new LocalVariable("count", new Register(null, "COUNT"));
                     count.Type = getCount.ReturnType;
-                    block.Instructions.Insert(i, new Instruction(-1, OpCode.Call, getCount, count, list));
+                    block.Instructions.Insert(i, new Instruction(-1, OpCode.Call, getCount, count, list) { Address = instruction.Address });
                     i++;
                     instruction.SetOperand(j, count);
                     changed = true;
