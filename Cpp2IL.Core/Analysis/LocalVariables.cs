@@ -364,7 +364,7 @@ public static class LocalVariables
         PropagateFromParameters(method);
         SeedRuntimeClassTypes(method);
         SeedNewobjResults(method);
-        SeedMethodInfoTypes(method);
+        Inference.MetadataHandleSeeds.Run(method);
         SeedComparisonResults(method);
         SeedFloatLiterals(method);
     }
@@ -426,7 +426,9 @@ public static class LocalVariables
         if (TraceMethod != 0 && TraceDir != null && method.UnderlyingPointer == TraceMethod && _traceIndex < TraceStageLimit)
         {
             System.IO.Directory.CreateDirectory(TraceDir);
-            var lines = method.ControlFlowGraph!.Blocks.SelectMany(b => b.Instructions.Select(i => $"b{b.ID} {i}"));
+            var lines = method.ControlFlowGraph!.Blocks.SelectMany(b =>
+                new[] { $"# b{b.ID} predecessors=[{string.Join(",", b.Predecessors.Select(p => p.ID))}] successors=[{string.Join(",", b.Successors.Select(s => s.ID))}]" }
+                    .Concat(b.Instructions.Select(i => $"b{b.ID} {i}")));
             System.IO.File.WriteAllText(System.IO.Path.Combine(TraceDir, $"{_traceIndex++:D3}_{pass.Replace('.', '_')}.txt"), string.Join("\n", lines));
             if (pass == "ReferenceTypeConstraints")
             {
@@ -488,23 +490,6 @@ public static class LocalVariables
             _ => null,
         };
 
-    // A method/field-metadata global load (Move local, methodof(M) / fieldof(F)) puts a MethodInfo*
-    // or FieldInfo* into the local. MetadataResolver already resolved the address to a context naming
-    // the member; that same context is the local's type (a runtime handle, recoverable via its
-    // RepresentedMethod/RepresentedField).
-    private static void SeedMethodInfoTypes(MethodAnalysisContext method)
-    {
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
-        {
-            if (instruction.OpCode != OpCode.Move || instruction.Operands.Count < 2)
-                continue;
-
-            if (instruction.Operands[0] is LocalVariable destination
-                && instruction.Operands[1] is RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext)
-                destination.Type = (TypeAnalysisContext)instruction.Operands[1];
-        }
-    }
-
     // A comparison (CheckEqual, CheckLess, ...) writes a 0/1 result into its destination, so that local
     // is a System.Boolean regardless of what the compared operands are.
     private static void SeedComparisonResults(MethodAnalysisContext method)
@@ -534,18 +519,17 @@ public static class LocalVariables
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
-            if (!instruction.HasSignatureArguments || instruction.Operands[0] is not MethodAnalysisContext calledMethod)
+            if (Inference.CallSiteSignature.Read(instruction) is not { } signature || IsInjectedHelper(signature.Method))
                 continue;
 
-            if (ShouldDeferSharedGenericTyping(instruction, calledMethod) || IsInjectedHelper(calledMethod))
-                continue;
+            var calledMethod = signature.Method;
 
             var firstArg = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
 
             // the receiver of a value type's instance method is a pointer to the value
             if (!calledMethod.IsStatic && firstArg < instruction.Operands.Count
                 && instruction.Operands[firstArg] is AddressOf { Target: LocalVariable receiver }
-                && calledMethod.DeclaringType is { IsValueType: true } declaringType)
+                && signature.ReceiverType is { IsValueType: true } declaringType)
                 changed |= SetTypeIfUnknown(receiver, declaringType);
 
             var paramOffset = firstArg + (calledMethod.IsStatic ? 0 : 1);
@@ -557,7 +541,7 @@ public static class LocalVariables
                     continue;
 
                 if (instruction.Operands[i] is AddressOf { Target: LocalVariable referenced }
-                    && calledMethod.Parameters[parameterIndex].ParameterType is ByRefTypeAnalysisContext { ElementType: { } referencedType })
+                    && signature.ParameterType(parameterIndex) is ByRefTypeAnalysisContext { ElementType: { } referencedType })
                     changed |= SetTypeIfUnknown(referenced, referencedType);
             }
         }
@@ -580,6 +564,7 @@ public static class LocalVariables
         {
             LocalVariable local => local.Type,
             AddressOf { Target: LocalVariable addressed } => addressed.Type,
+            AddressOf { Target: FieldReference field } => field.Field.FieldType,
             FieldReference field => field.Field.FieldType,
             _ => null
         };
@@ -587,12 +572,15 @@ public static class LocalVariables
         if (receiverType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext && receiverType is WrappedTypeAnalysisContext { ElementType: { } pointee })
             receiverType = pointee;
 
-        if (receiverType is not GenericInstanceTypeAnalysisContext { GenericType: { } genericType, GenericArguments: { } arguments }
-            || arguments.Count != declaring.GenericParameters.Count
-            || !(ReferenceEquals(genericType, declaring) || genericType.Definition != null && genericType.Definition == declaring.Definition))
-            return null;
-
-        return arguments;
+        if (receiverType == null) return null;
+        var contract = GenericReceiverContract.Resolve(receiverType, declaring);
+        IReadOnlyList<TypeAnalysisContext>? arguments = contract switch
+        {
+            GenericInstanceTypeAnalysisContext instance => instance.GenericArguments,
+            { GenericParameters.Count: > 0 } definition => definition.GenericParameters.Cast<TypeAnalysisContext>().ToArray(),
+            _ => null
+        };
+        return arguments?.Count == declaring.GenericParameters.Count ? arguments : null;
     }
 
     // A local typed as a base class by a call parameter is really the derived type its definition loads: the
@@ -600,7 +588,7 @@ public static class LocalVariables
     private static bool Specialize(LocalVariable local, TypeAnalysisContext? type)
     {
         if (!Inference.ReferenceTypeConstraints.Allows(local, type)) return false;
-        if (type == null || local.Type is not { } current || ReferenceEquals(current, type) || current.FullName == type.FullName)
+        if (type == null || local.Type is not { } current || TypeIdentity.Same(current, type))
             return false;
 
         if (type.IsValueType || current.IsValueType || type is GenericParameterTypeAnalysisContext
@@ -610,7 +598,7 @@ public static class LocalVariables
 
         for (var ancestor = type.BaseType; ancestor != null; ancestor = ancestor.BaseType)
         {
-            if (ancestor.FullName == current.FullName)
+            if (TypeIdentity.Same(ancestor, current))
             {
                 local.Type = type;
                 return true;
@@ -627,14 +615,14 @@ public static class LocalVariables
         if (!Inference.ReferenceTypeConstraints.Allows(local, type)) return false;
         if (local.Type is not { IsValueType: false, IsInterface: false } current || type.IsValueType || type.IsInterface
             || IsMetadataHandle(current) || IsMetadataHandle(type) || current is GenericParameterTypeAnalysisContext || type is GenericParameterTypeAnalysisContext
-            || current.FullName == type.FullName || current.FullName == "System.Object")
+            || TypeIdentity.Same(current, type) || current.FullName == "System.Object")
             return false;
 
         for (var ancestor = type.BaseType; ancestor != null; ancestor = ancestor.BaseType)
-            if (ancestor.FullName == current.FullName)
+            if (TypeIdentity.Same(ancestor, current))
                 return false; // related: Specialize's business
         for (var ancestor = current.BaseType; ancestor != null; ancestor = ancestor.BaseType)
-            if (ancestor.FullName == type.FullName)
+            if (TypeIdentity.Same(ancestor, type))
                 return false;
 
         local.Type = type;
@@ -700,7 +688,7 @@ public static class LocalVariables
 
         for (var t = b; t != null; t = t.BaseType)
         {
-            var match = ancestors.FirstOrDefault(x => x.FullName == t.FullName);
+            var match = ancestors.FirstOrDefault(x => TypeIdentity.Same(x, t));
             if (match != null)
                 return match.FullName == "System.Object" ? null : match;
         }
@@ -712,19 +700,8 @@ public static class LocalVariables
         type is RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
             or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext;
 
-    private static bool SameHandle(TypeAnalysisContext a, TypeAnalysisContext b) =>
-        (a, b) switch
-        {
-            (RuntimeMethodInfoAnalysisContext ma, RuntimeMethodInfoAnalysisContext mb) => ma.RequiresVirtualDispatch == mb.RequiresVirtualDispatch
-                && (!ma.RequiresVirtualDispatch || ReferenceEquals(ma.VirtualDispatchReceiver, mb.VirtualDispatchReceiver))
-                && MethodIdentity.Same(ma.RepresentedMethod, mb.RepresentedMethod),
-            (RuntimeClassTypeAnalysisContext ca, RuntimeClassTypeAnalysisContext cb) => ca.RepresentedType.FullName == cb.RepresentedType.FullName,
-            (StaticFieldStorageTypeAnalysisContext sa, StaticFieldStorageTypeAnalysisContext sb) => sa.GetType() == sb.GetType() && sa.OwnerType.FullName == sb.OwnerType.FullName,
-            (RuntimeFieldInfoAnalysisContext fa, RuntimeFieldInfoAnalysisContext fb) => ReferenceEquals(fa, fb),
-            (RgctxTableTypeAnalysisContext ra, RgctxTableTypeAnalysisContext rb) => Inference.ReferenceTypeConstraints.Same(ra.OwnerType, rb.OwnerType),
-            (MethodRgctxTableTypeAnalysisContext ra, MethodRgctxTableTypeAnalysisContext rb) => ReferenceEquals(ra.OwnerMethod, rb.OwnerMethod),
-            _ => false
-        };
+    private static bool SameHandle(TypeAnalysisContext a, TypeAnalysisContext b)
+        => IsMetadataHandle(a) && IsMetadataHandle(b) && TypeIdentity.Same(a, b);
 
     // a struct element is only the element when the access starts on an element boundary and is not scaled past
     // it: [points + 0x24] is points[0].y, a float, not a Vector2
@@ -1153,7 +1130,7 @@ public static class LocalVariables
         {
             if (klassDest.Type is RuntimeClassTypeAnalysisContext existing)
             {
-                if (baseType.FullName == existing.RepresentedType.FullName) return false;
+                if (TypeIdentity.Same(baseType, existing.RepresentedType)) return false;
                 // This load is derived from its source, not independent type evidence. A stronger producer
                 // may replace an earlier interface/base guess; virtual dispatch must see the updated owner.
                 klassDest.Type = new RuntimeClassTypeAnalysisContext(baseType, baseType.DeclaringAssembly);
@@ -1214,7 +1191,7 @@ public static class LocalVariables
                     else
                         agree &= SameHandle(chosen, inputType);
                 }
-                else if (!chosen.IsValueType && !inputType.IsValueType && chosen.FullName != inputType.FullName)
+                else if (!chosen.IsValueType && !inputType.IsValueType && !TypeIdentity.Same(chosen, inputType))
                     chosen = CommonBase(chosen, inputType) ?? chosen; // two classes merging: what they share
             }
             if (WatchedRegister != null && destination.Register.ToString() == WatchedRegister && chosen != null)
@@ -1261,7 +1238,7 @@ public static class LocalVariables
                     case Immediate { Value: 0 }:
                         continue;
                     case LocalVariable { Type: { IsValueType: false } inputType } when !IsMetadataHandle(inputType):
-                        common = common == null ? inputType : common.FullName == inputType.FullName ? common : CommonBase(common, inputType);
+                        common = common == null ? inputType : TypeIdentity.Same(common, inputType) ? common : CommonBase(common, inputType);
                         if (common == null)
                             onlyNullOrTyped = false;
                         break;
@@ -1272,7 +1249,7 @@ public static class LocalVariables
                 if (!onlyNullOrTyped)
                     break;
             }
-            if (onlyNullOrTyped && common != null && common.FullName != currentType.FullName && Specialize(destination, common))
+            if (onlyNullOrTyped && common != null && !TypeIdentity.Same(common, currentType) && Specialize(destination, common))
                 changed = true;
         }
 

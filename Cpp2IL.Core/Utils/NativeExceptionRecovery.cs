@@ -22,7 +22,8 @@ internal static class NativeExceptionRecovery
             if (issue != null) method.AnalysisWarnings.Remove(issue);
             return null;
         }
-        if (issue != null && Arm64RegionFieldFinally.Apply(method, definition, instructionMap))
+        if (issue != null && (Arm64RegionFieldFinally.Apply(method, definition, instructionMap)
+            || Arm64StackCleanupFinally.Apply(method, definition, instructionMap)))
         {
             method.AnalysisWarnings.Remove(issue);
             return null;
@@ -30,7 +31,11 @@ internal static class NativeExceptionRecovery
         // No native handler evidence: ordinary calls retain CLR exception propagation.
         // Unknown evidence also retains the calls; it does not justify synthesizing a catch.
         Arm64FieldFinally.Apply(method, definition, instructionMap);
-        Arm64MonitorFinally.Apply(method, definition, instructionMap);
+        if(Arm64MonitorFinally.Apply(method, definition, instructionMap))
+        {
+            if(issue!=null)method.AnalysisWarnings.Remove(issue);
+            return null;
+        }
         if (!Arm64CallCatchReturn.Apply(method, definition, instructionMap))
         {
             // A whole native exception CFG consisting solely of proven empty cleanup

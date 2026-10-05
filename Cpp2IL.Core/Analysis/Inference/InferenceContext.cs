@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 
@@ -24,8 +23,9 @@ public sealed class InferenceContext
 
     public static InferenceContext Build(MethodAnalysisContext method)
     {
+        var values = new InferenceValueGraph(method);
         var readByNonPhi = new HashSet<LocalVariable>();
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var instruction in values.Instructions)
         {
             if (instruction.OpCode == OpCode.Phi)
                 continue;
@@ -38,46 +38,22 @@ public sealed class InferenceContext
 
             for (var operandIndex = 0; operandIndex < instruction.Operands.Count && operandIndex < realOperands; operandIndex++)
             {
-                switch (instruction.Operands[operandIndex])
-                {
-                    case LocalVariable local when !ReferenceEquals(local, instruction.Destination):
-                        readByNonPhi.Add(local);
-                        break;
-                    case MemoryOperand memory:
-                        if (memory.Base is LocalVariable memoryBase) readByNonPhi.Add(memoryBase);
-                        if (memory.Index is LocalVariable memoryIndex) readByNonPhi.Add(memoryIndex);
-                        break;
-                    case FieldReference { Local: { } fieldLocal }:
-                        readByNonPhi.Add(fieldLocal);
-                        break;
-                    case ArrayAccess array:
-                        readByNonPhi.Add(array.Array);
-                        if (array.Index is LocalVariable arrayIndex) readByNonPhi.Add(arrayIndex);
-                        break;
-                    case ArrayLength length:
-                        readByNonPhi.Add(length.Array);
-                        break;
-                    case AddressOf { Target: LocalVariable addressed }:
-                        readByNonPhi.Add(addressed);
-                        break;
-                }
+                var operand = instruction.Operands[operandIndex];
+                var destinationIndex = instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
+                // Skip only the definition occurrence. A read-modify-write operation
+                // can read the very same local again in a source position.
+                if (operandIndex == destinationIndex && operand is LocalVariable
+                    && ReferenceEquals(operand, instruction.Destination)) continue;
+                readByNonPhi.UnionWith(OperandLocals.Read(operand));
             }
         }
 
-        // a phi read only by phis that are themselves read counts as read: follow the chains to a fixpoint
-        bool grew;
-        do
-        {
-            grew = false;
-            foreach (var phi in method.ControlFlowGraph!.Instructions)
-                if (phi.OpCode == OpCode.Phi && phi.Operands[0] is LocalVariable phiDest && readByNonPhi.Contains(phiDest))
-                    foreach (var input in phi.Operands.Skip(1))
-                        if (input is LocalVariable inputLocal && readByNonPhi.Add(inputLocal))
-                            grew = true;
-        } while (grew);
+        // Only newly live values wake their phi inputs. Cycles without an external
+        // consumer stay dead; instruction order does not affect the closure.
+        readByNonPhi = values.ReadThroughPhis(readByNonPhi).Values;
 
         var dereferenced = new HashSet<LocalVariable>();
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var instruction in values.Instructions)
             foreach (var operand in instruction.Operands)
                 switch (operand)
                 {
@@ -86,7 +62,7 @@ public sealed class InferenceContext
                 }
 
         var addressing = new HashSet<LocalVariable>(dereferenced);
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var instruction in values.Instructions)
             foreach (var operand in instruction.Operands)
                 switch (operand)
                 {

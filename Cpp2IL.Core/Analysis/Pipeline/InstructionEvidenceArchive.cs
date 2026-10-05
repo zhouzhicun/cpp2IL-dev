@@ -14,7 +14,7 @@ using Cpp2IL.Core.Model.Contexts;
 namespace Cpp2IL.Core.Analysis.Pipeline;
 
 /// <summary>Immutable source evidence, separate from the mutable analysis/emission graph.
-/// This is an opt-in migration layer, not a replacement for every legacy rewrite.</summary>
+/// The initial evidence is always retained; verbose rewrite history is optional.</summary>
 public sealed class InstructionEvidenceArchive
 {
     public sealed record OperandEvidence(string Kind, string Text, string? Type, long? Offset,
@@ -47,19 +47,28 @@ public sealed class InstructionEvidenceArchive
     public ReadOnlyCollection<Version> Introduced => _introduced.AsReadOnly();
     public ReadOnlyCollection<Retirement> Retired => _retired.AsReadOnly();
     public ReadOnlyCollection<Recognition> Recognitions => _recognitions.AsReadOnly();
-    public string NativeBytesHex { get; }
+    private readonly byte[] _nativeBytes;
+    private readonly bool _recordHistory;
+    private readonly Dictionary<Instruction, Version> _originalByInstruction = new();
+    public string NativeBytesHex => Hex(_nativeBytes);
     public string Stage { get; private set; } = "initial-graph";
     public int CacheHits { get; private set; }
     public int CacheInvalidations { get; private set; }
 
-    public InstructionEvidenceArchive(IEnumerable<Instruction> instructions, byte[]? nativeBytes = null)
+    public InstructionEvidenceArchive(IEnumerable<Instruction> instructions, byte[]? nativeBytes = null, bool recordHistory = true)
     {
+        _recordHistory = recordHistory;
         var source = instructions.ToArray();
         foreach (var instruction in source) Attach(instruction);
-        Original = Array.AsReadOnly(source.Select(Snapshot).ToArray());
+        var original = source.Select(Snapshot).ToArray();
+        for (var n = 0; n < source.Length; n++) _originalByInstruction.Add(source[n], original[n]);
+        Original = Array.AsReadOnly(original);
         _capturedOriginal = true;
-        NativeBytesHex = Hex(nativeBytes ?? []);
+        _nativeBytes = nativeBytes?.ToArray() ?? [];
     }
+
+    /// <summary>Original lifting evidence, independent of the instruction's current semantic form.</summary>
+    public Version? OriginalOf(Instruction instruction) => _originalByInstruction.GetValueOrDefault(instruction);
 
     private int Attach(Instruction instruction)
     {
@@ -67,7 +76,7 @@ public sealed class InstructionEvidenceArchive
         id = _ids.Count + 1;
         _ids.Add(instruction, id);
         instruction.EvidenceArchive = this;
-        if (_capturedOriginal) _introduced.Add(Snapshot(instruction));
+        if (_capturedOriginal && _recordHistory) _introduced.Add(Snapshot(instruction));
         return id;
     }
 
@@ -84,7 +93,9 @@ public sealed class InstructionEvidenceArchive
     public void EndStage() => Stage = "outside-pass";
 
     internal void BeforeRetirement(Instruction instruction)
-        => _retired.Add(new(Stage, Snapshot(instruction)));
+    {
+        if (_recordHistory) _retired.Add(new(Stage, Snapshot(instruction)));
+    }
 
     public Version Snapshot(Instruction instruction)
         => new(Attach(instruction), instruction.Index, instruction.Address, instruction.OpCode.ToString(),

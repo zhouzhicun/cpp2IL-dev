@@ -39,20 +39,18 @@ public static class ReferenceTypeConstraints
     }
 
     public static bool Run(MethodAnalysisContext method)
+        => Analyze(method).Commit();
+
+    // Producer evidence and use bounds are read from one stable epoch. No group's
+    // newly selected type becomes another group's input during this same solve.
+    internal static ReferenceTypeSolution Analyze(MethodAnalysisContext method)
     {
-        var instructions = method.ControlFlowGraph!.Instructions.ToList();
-        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
-        var locals = new HashSet<LocalVariable>(method.ParameterLocals);
-        foreach (var instruction in instructions)
-        {
-            foreach (var operand in instruction.Operands)
-                foreach (var local in OperandLocals(operand)) locals.Add(local);
-            if (instruction.Destination is LocalVariable dest)
-            {
-                if (!definitions.TryGetValue(dest, out var list)) definitions[dest] = list = [];
-                list.Add(instruction);
-            }
-        }
+        var graph = new InferenceValueGraph(method);
+        var instructions = graph.Instructions;
+        var definitions = graph.Definitions;
+        var locals = graph.Locals;
+        var callAnchors = CallTypeAnchor.Capture(instructions);
+        TypeAnalysisContext? Produced(Instruction instruction) => ProducedType(instruction, callAnchors.GetValueOrDefault(instruction));
 
         // Native register-pair results may not have been typed yet. Their copies still carry aggregate bits;
         // IntegerAggregateReferenceProjection must extract a reference field before a consumer can constrain it.
@@ -69,42 +67,22 @@ public static class ReferenceTypeConstraints
         foreach (var instruction in instructions)
         {
             if (instruction.Destination is not LocalVariable dest) continue;
-            var produced = ProducedType(instruction);
+            var produced = Produced(instruction);
             if (produced != null && !IsReference(produced)
                 || instruction.IntegerAggregateLowLaneType != null || instruction.IntegerAggregateReturnCall != null
                 || instruction.IsCall && LocalVariables.IsMetadataInit(instruction.Operands[0], keyFunctions))
                 nonReferences.Add(dest);
         }
-        bool grew;
-        do
-        {
-            grew = false;
-            foreach (var instruction in instructions)
-            {
-                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable to, LocalVariable from] }
-                    && (nonReferences.Contains(to) || nonReferences.Contains(from)))
-                {
-                    if (!boxedReferences.Contains(to)) grew |= nonReferences.Add(to);
-                    if (!boxedReferences.Contains(from)) grew |= nonReferences.Add(from);
-                }
-                if (instruction is { OpCode: OpCode.Phi, Destination: LocalVariable joined }
-                    && !boxedReferences.Contains(joined)
-                    && instruction.Operands.Skip(1).OfType<LocalVariable>().Any(nonReferences.Contains))
-                    grew |= nonReferences.Add(joined);
-            }
-        } while (grew);
+        nonReferences = graph.NonReferenceClosure(nonReferences, boxedReferences).Values;
 
         // Out of SSA a register can hold unrelated values on different paths. Do not connect such a register.
         var eligible = locals.Where(l => (l.Type == null || IsReference(l.Type) || boxedReferences.Contains(l))
             && !nonReferences.Contains(l)
             && (!definitions.TryGetValue(l, out var d) || d.Count == 1 || testedReferences.ContainsKey(l))).ToHashSet();
-        var changed = false;
+        var solution = new ReferenceTypeSolution(locals);
         void Release(LocalVariable local)
         {
-            if (local.ReferenceTypeResolution is not { } old) return;
-            if (Same(local.Type, old.Type) && !Same(local.Type, local.ReferenceTypeSeed))
-            { local.Type = local.ReferenceTypeSeed; changed = true; }
-            local.ReferenceTypeResolution = null;
+            solution.Release(local);
         }
         foreach (var local in locals)
             if (!eligible.Contains(local)) Release(local);
@@ -143,18 +121,18 @@ public static class ReferenceTypeConstraints
             {
                 // Do not promote a previous consumer inference into independent producer evidence.
                 if (local.ReferenceTypeResolution == null || !Same(local.Type, local.ReferenceTypeResolution.Type))
-                    local.ReferenceTypeSeed = local.Type;
+                    solution.SetSeed(local, local.Type);
                 // Array.CreateInstance, for example, declares Array but a dedicated recovery can prove string[,].
                 // Keep independently established refinements compatible with the producer's static contract.
-                var declared = d == null ? null : ProducedType(d[0]);
-                if (declared == null || local.ReferenceTypeSeed != null && Assignable(local.ReferenceTypeSeed, declared))
-                    Add(local, local.ReferenceTypeSeed, Producer, "existing-source");
+                var declared = d == null ? null : Produced(d[0]);
+                if (declared == null || solution.Seed(local) != null && Assignable(solution.Seed(local), declared))
+                    Add(local, solution.Seed(local), Producer, "existing-source");
             }
             if (method.ParameterLocals.Contains(local))
                 Add(local, local.Type, Producer, "method-parameter");
         }
 
-        var phiEvidence = ReferencePhiEvidence.Collect(definitions, method.AppContext.Binary.PointerSizeBytes * 8, ProducedType);
+        var phiEvidence = ReferencePhiEvidence.Collect(definitions, method.AppContext.Binary.PointerSizeBytes * 8, Produced);
         foreach (var (local, type) in testedReferences) Add(local, type, Exact, "type-test-producer-boundary");
         foreach (var instruction in instructions)
         {
@@ -230,7 +208,7 @@ public static class ReferenceTypeConstraints
                     break;
             }
 
-            if (CallSiteSignature.Read(instruction) is not { } signature || LocalVariables.IsInjectedHelper(signature.Method))
+            if (!callAnchors.TryGetValue(instruction, out var signature) || LocalVariables.IsInjectedHelper(signature.Method))
                 continue;
             var callee = signature.Method;
             var first = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
@@ -242,7 +220,7 @@ public static class ReferenceTypeConstraints
             for (var p = 0; p < callee.Parameters.Count && start + p < instruction.Operands.Count; p++)
             {
                 var argument = instruction.Operands[start + p];
-                if (signature.ParameterType(p) is ByRefTypeAnalysisContext byref)
+                if (signature.ParameterTypes[p] is ByRefTypeAnalysisContext byref)
                 {
                     // ref/out declares the storage type, not merely a possible use of its old value.
                     // The address can still be a separate SSA local before simplification folds the lea.
@@ -253,7 +231,7 @@ public static class ReferenceTypeConstraints
                         Add(storage, byref.ElementType, Producer, "byref-storage", at);
                 }
                 else if (argument is LocalVariable local)
-                    Add(local, signature.ParameterType(p), UseBound, "call-argument", at, instruction);
+                    Add(local, signature.ParameterTypes[p], UseBound, "call-argument", at, instruction);
             }
         }
 
@@ -292,7 +270,7 @@ public static class ReferenceTypeConstraints
             }
             else Apply(members, evidence, groupPending);
         }
-        return changed;
+        return solution;
 
         void Apply(IEnumerable<LocalVariable> targets, List<ReferenceTypeEvidence> evidence, bool groupPending)
         {
@@ -306,18 +284,17 @@ public static class ReferenceTypeConstraints
             // guess bind its members irreversibly before that source has had a chance to provide its type.
             // This snapshot covers the whole copy group until the next solve, including fields rewritten mid-pass.
             var pending = highest < Producer && groupPending;
-            var resolution = new ReferenceTypeResolution(selected, conflict, evidence, pending);
+            var resolution = new ReferenceTypeResolution(selected, conflict, evidence.ToArray(), pending);
             foreach (var local in targets)
             {
                 // Signature locals describe the public managed contract, not a recovered temporary cast.
                 if (method.ParameterLocals.Contains(local))
                 {
-                    local.ReferenceTypeResolution = new(local.Type, conflict, evidence);
+                    solution.Resolve(local, new(local.Type, conflict, evidence.ToArray()), local.Type);
                     continue;
                 }
-                local.ReferenceTypeResolution = resolution;
-                var applied = pending ? local.ReferenceTypeSeed : selected;
-                if (!Same(local.Type, applied)) { local.Type = applied; changed = true; }
+                var applied = pending ? solution.Seed(local) : selected;
+                solution.Resolve(local, resolution, applied);
             }
         }
     }
@@ -333,11 +310,16 @@ public static class ReferenceTypeConstraints
         _ => false
     };
 
-    private static TypeAnalysisContext? ProducedType(Instruction instruction) => instruction switch
+    private static TypeAnalysisContext? ProducedType(Instruction instruction, CallTypeAnchor? call) => instruction switch
     {
+        // Even a mixed post-SSA local retains this definition's native-handle
+        // evidence. A managed consumer cannot erase it or type its copy chain
+        // as an array/object merely because global handle seeding was unsafe.
+        { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext handle] }
+            when LocalVariables.IsMetadataHandle(handle) => handle,
         { OpCode: OpCode.ReadSelectedStaticField or OpCode.AddressSelectedStaticField, Operands: [_, _, StaticFieldChoices choices] } => choices.FieldType,
         { OpCode: OpCode.ConstructObject, Operands: [_, MethodAnalysisContext constructor, ..] } => constructor.DeclaringType,
-        { OpCode: OpCode.Call, Operands: [MethodAnalysisContext, ..] } => CallSiteSignature.Read(instruction)?.ResultType,
+        { OpCode: OpCode.Call, Operands: [MethodAnalysisContext, ..] } => call?.ResultType,
         { OpCode: OpCode.Move, Operands: [_, FieldReference field] } => field.Field.FieldType,
         { OpCode: OpCode.Move, Operands: [_, ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array }] } => array.ElementType,
         { OpCode: OpCode.ExtractFloatAggregate, Operands: [_, TypeAnalysisContext aggregate, _, Immediate lane] }
@@ -359,29 +341,9 @@ public static class ReferenceTypeConstraints
         return array.ElementType;
     }
 
-    private static IEnumerable<LocalVariable> OperandLocals(IOperand operand)
-    {
-        switch (operand)
-        {
-            case LocalVariable l: yield return l; break;
-            case FieldReference f: yield return f.Local; break;
-            case MemoryOperand m:
-                if (m.Base is LocalVariable b) yield return b;
-                if (m.Index is LocalVariable i) yield return i;
-                break;
-            case ArrayAccess a:
-                yield return a.Array;
-                if (a.Index is LocalVariable index) yield return index;
-                break;
-            case AddressOf a:
-                foreach (var l in OperandLocals(a.Target)) yield return l;
-                break;
-        }
-    }
-
     internal static TypeAnalysisContext CommonType(List<TypeAnalysisContext> types, TypeAnalysisContext fallback)
     {
-        var seen = new HashSet<TypeAnalysisContext>();
+        var seen = new HashSet<TypeAnalysisContext>(TypeIdentity.Comparer);
         for (var candidate = types[0]; candidate != null && seen.Add(candidate); candidate = Base(candidate))
             if (types.All(t => Assignable(t, candidate))) return candidate;
         return fallback;
@@ -391,32 +353,18 @@ public static class ReferenceTypeConstraints
         type is GenericInstanceTypeAnalysisContext g && (type.BaseType ?? g.GenericType.BaseType) is { } b
             ? GenericInstantiation.Instantiate(b, g.GenericArguments, []) : type.BaseType;
 
-    internal static bool Same(TypeAnalysisContext? a, TypeAnalysisContext? b)
-    {
-        if (ReferenceEquals(a, b)) return true;
-        if (a == null || b == null || a.GetType() != b.GetType() || a.DeclaringAssembly != b.DeclaringAssembly) return false;
-        if (a is GenericParameterTypeAnalysisContext pa && b is GenericParameterTypeAnalysisContext pb)
-            return ReferenceEquals(pa.Owner, pb.Owner) && pa.Type == pb.Type && pa.Index == pb.Index;
-        if (a is GenericInstanceTypeAnalysisContext ga && b is GenericInstanceTypeAnalysisContext gb)
-            return Same(ga.GenericType, gb.GenericType) && ga.GenericArguments.Count == gb.GenericArguments.Count
-                && ga.GenericArguments.Zip(gb.GenericArguments).All(p => Same(p.First, p.Second));
-        if (a is ByRefTypeAnalysisContext ra && b is ByRefTypeAnalysisContext rb) return Same(ra.ElementType, rb.ElementType);
-        if (a is PointerTypeAnalysisContext xa && b is PointerTypeAnalysisContext xb) return Same(xa.ElementType, xb.ElementType);
-        if (a is SzArrayTypeAnalysisContext aa && b is SzArrayTypeAnalysisContext ab) return Same(aa.ElementType, ab.ElementType);
-        if (a is ArrayTypeAnalysisContext ma && b is ArrayTypeAnalysisContext mb) return ma.Rank == mb.Rank && Same(ma.ElementType, mb.ElementType);
-        return a.Definition != null || b.Definition != null ? a.Definition == b.Definition : a.FullName == b.FullName;
-    }
+    internal static bool Same(TypeAnalysisContext? a, TypeAnalysisContext? b) => TypeIdentity.Same(a, b);
 
     internal static bool Assignable(TypeAnalysisContext? type, TypeAnalysisContext bound)
     {
         if (type == null) return false;
         var pending = new Stack<TypeAnalysisContext>(); pending.Push(type);
-        var visited = new HashSet<string>();
+        var visited = new HashSet<TypeAnalysisContext>(TypeIdentity.Comparer);
         while (pending.Count > 0 && visited.Count < 128)
         {
             var current = pending.Pop();
             if (Same(current, bound) || bound.FullName == "System.Object" && IsReference(current)) return true;
-            if (!visited.Add(current.FullName)) continue;
+            if (!visited.Add(current)) continue;
             if (Base(current) is { } parent) pending.Push(parent);
             if (current is GenericInstanceTypeAnalysisContext g)
                 foreach (var contract in g.GenericType.InterfaceContexts)

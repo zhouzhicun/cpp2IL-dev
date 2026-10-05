@@ -75,7 +75,7 @@ internal static class ArrayInductionAddressRecovery
                                     || !ArrayElementAddressRecovery.CheckedElementStore(reader, initial.Array, index, context)) valid = false;
                                 accesses.Add((reader, operand, memory));
                             }
-                            else if (MatchContext.ReadLocals(new(-1, OpCode.Return, reader.Operands[operand])).Contains(pointer)) valid = false;
+                            else if (OperandLocals.Read(reader.Operands[operand]).Contains(pointer)) valid = false;
                         }
                     }
                     if (!valid || accesses.Count == 0) continue;

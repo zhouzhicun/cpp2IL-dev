@@ -118,5 +118,5 @@ internal static class ArrayByteOffsetAccessDetector
     }
 
     private static bool Reads(IOperand operand, LocalVariable local) =>
-        MatchContext.ReadLocals(new(-1, OpCode.Return, operand)).Contains(local);
+        OperandLocals.Read(operand).Contains(local);
 }

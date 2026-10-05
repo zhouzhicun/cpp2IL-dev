@@ -80,7 +80,7 @@ internal static class UnusedReceiverRecovery
         if (!reader.HasSignatureArguments || reader.Operands[0] is not MethodAnalysisContext target) return false;
         var first = (reader.OpCode == OpCode.Call ? 2 : 1) + (target.IsStatic ? 0 : 1);
         return reader.Operands.Skip(first).Take(target.Parameters.Count)
-            .Any(operand => MatchContext.ReadLocals(new(-1, OpCode.Return, operand)).Contains(value));
+            .Any(operand => OperandLocals.Read(operand).Contains(value));
     }
 
     private static bool DerivesFrom(TypeAnalysisContext type, TypeAnalysisContext ancestor)

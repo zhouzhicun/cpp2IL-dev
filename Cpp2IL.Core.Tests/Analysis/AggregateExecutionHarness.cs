@@ -57,7 +57,7 @@ internal sealed class AggregateExecutionHarness(ApplicationAnalysisContext app, 
         var primitive = type.FullName is "System.Object" or "System.String" or "System.Type" or "System.Array" or "System.Reflection.MethodBase" or "System.Reflection.MemberInfo" or "System.Threading.Interlocked"
             or "System.Single" or "System.Double" or "System.Boolean" or "System.Void"
             or "System.Byte" or "System.SByte" or "System.Char" or "System.Int16" or "System.UInt16"
-            or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr";
+            or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr" or "System.RuntimeFieldHandle";
         var mapped = new InjectedTypeAnalysisContext(app.Assemblies.First(), primitive ? type.Namespace : "Generated",
             primitive ? type.Name : "Value" + _types.Count, type.IsValueType ? app.SystemTypes.SystemValueTypeType : app.SystemTypes.SystemObjectType,
             TypeAttributes.Public | TypeAttributes.SequentialLayout);
@@ -161,6 +161,8 @@ internal sealed class AggregateExecutionHarness(ApplicationAnalysisContext app, 
             ConcreteGenericMethodAnalysisContext { DeclaringType: GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Nullable`1" or "System.Collections.Generic.KeyValuePair`2" } nullable } call
                 => new ConcreteGenericMethodAnalysisContext(new InjectedMethodAnalysisContext(((GenericInstanceTypeAnalysisContext)Map(nullable)).GenericType,
                     call.Name, Map(call.BaseMethodContext.ReturnType), call.Attributes, []), nullable.GenericArguments.Select(Map), []),
+            RuntimeFieldInfoAnalysisContext field => new RuntimeFieldInfoAnalysisContext(
+                Map(field.RepresentedField.DeclaringType).Fields.Single(f => f.Name == field.RepresentedField.Name), field.DeclaringAssembly),
             TypeAnalysisContext t => Map(t),
             RuntimeTypeSize size => new RuntimeTypeSize(Map(size.Type)),
             StaticFieldChoices choices => new StaticFieldChoices(Map(choices.FieldType), choices.Cases.Select(c => (c.Index, Map(c.Field.DeclaringType).Fields.Single(f => f.Name == c.Field.Name))).ToArray()),

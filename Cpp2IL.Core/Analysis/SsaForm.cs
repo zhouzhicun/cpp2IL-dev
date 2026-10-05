@@ -240,6 +240,7 @@ public class SsaForm
     private void InsertPhiFunctions(ISILControlFlowGraph graph, DominatorInfo dominance)
     {
         var defSites = GetDefinitionSites(graph);
+        var liveIn = ComputeRegisterLiveIn(graph);
 
         foreach (var entry in defSites)
         {
@@ -260,6 +261,9 @@ public class SsaForm
 
                 foreach (var frontierBlock in frontier)
                 {
+                    // A definition confined to one block must not become a type
+                    // candidate at a merge where its incoming value is never read.
+                    if (!liveIn[frontierBlock].Contains(regNumber)) continue;
                     // Only one phi per (block, register).
                     if (!hasPhi.Add(frontierBlock))
                         continue;
@@ -272,6 +276,37 @@ public class SsaForm
                 }
             }
         }
+    }
+
+    private Dictionary<Block, HashSet<int>> ComputeRegisterLiveIn(ISILControlFlowGraph graph)
+    {
+        var liveIn = graph.Blocks.ToDictionary(b => b, _ => new HashSet<int>());
+        var definitions = graph.Blocks.ToDictionary(b => b, _ => new HashSet<int>());
+        var work = new Queue<(Block Block, int Register)>();
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions)
+        {
+            // Read before kill is essential for x = x + 1 and addresses nested
+            // in memory operands. Block.Use includes later reads after a local
+            // definition, so it is not an upward-exposed liveness set.
+            foreach (var register in EnumerateRegisters(instruction))
+                if (!definitions[block].Contains(register.Number) && Reads(instruction, register, true)
+                    && liveIn[block].Add(register.Number)) work.Enqueue((block, register.Number));
+            if (instruction.Destination is Register destination) definitions[block].Add(destination.Number);
+            if (instruction.ImplicitDefinition is Register implicitDefinition) definitions[block].Add(implicitDefinition.Number);
+            if (_aggregateDefinitions.TryGetValue(instruction, out var aggregate))
+                foreach (var register in aggregate) definitions[block].Add(register.Number);
+            if (_clobbering.Contains(instruction))
+                foreach (var operand in instruction.Operands)
+                    if (operand is AddressOf { Target: Register addressed }) definitions[block].Add(addressed.Number);
+        }
+        // Every (block, register) enters once. This is a finite graph solve,
+        // independent of the managed type/field inference iteration budget.
+        while (work.TryDequeue(out var current))
+            foreach (var predecessor in current.Block.Predecessors)
+                if (!definitions[predecessor].Contains(current.Register) && liveIn[predecessor].Add(current.Register))
+                    work.Enqueue((predecessor, current.Register));
+        return liveIn;
     }
 
     private static Dictionary<int, HashSet<Block>> GetDefinitionSites(ISILControlFlowGraph graph)
@@ -443,73 +478,6 @@ public class SsaForm
         return versioned;
     }
 
-    /// <summary>
-    /// Destroys SSA form by replacing each phi with copies on the incoming edges. For a phi
-    /// <c>dest = phi(s0, s1, ...)</c> a <c>Move dest, s[i]</c> is appended (before the terminator)
-    /// to the i-th predecessor. Phi operands are positionally aligned to the predecessor list, so
-    /// the i-th source belongs to the i-th predecessor.
-    /// </summary>
-    public static void Remove(MethodAnalysisContext method)
-    {
-        var cfg = method.ControlFlowGraph!;
-
-        foreach (var block in cfg.Blocks)
-        {
-            var phiInstructions = block.Instructions
-                .Where(i => i.OpCode == OpCode.Phi)
-                .ToList();
-
-            if (phiInstructions.Count == 0)
-                continue;
-
-            for (var predIndex = 0; predIndex < block.Predecessors.Count; predIndex++)
-            {
-                var predecessor = block.Predecessors[predIndex];
-                var moves = new List<Instruction>();
-
-                foreach (var phi in phiInstructions)
-                {
-                    if (1 + predIndex >= phi.Operands.Count)
-                        continue;
-
-                    var destination = phi.Operands[0];
-                    var source = phi.Operands[1 + predIndex];
-
-                    // Skip redundant self-copies.
-                    if (Equals(destination, source))
-                        continue;
-
-                    moves.Add(new Instruction(-1, OpCode.Move, destination, source));
-                }
-
-                InsertBeforeTerminator(predecessor, moves);
-            }
-
-            foreach (var phi in phiInstructions)
-            {
-                phi.OpCode = OpCode.Nop;
-                phi.SetOperands();
-            }
-        }
-
-        cfg.RemoveNops();
-        cfg.RemoveEmptyBlocks();
-    }
-
-    /// <summary>
-    /// Inserts <paramref name="moves"/> at the end of <paramref name="block"/>, but before any
-    /// trailing control-flow instruction, so the copies execute on the outgoing edge.
-    /// </summary>
-    private static void InsertBeforeTerminator(Block block, List<Instruction> moves)
-    {
-        if (moves.Count == 0)
-            return;
-
-        var insertAt = block.Instructions.Count;
-
-        if (insertAt > 0 && !block.Instructions[insertAt - 1].IsFallThrough)
-            insertAt--;
-
-        block.Instructions.InsertRange(insertAt, moves);
-    }
+    /// <summary>Lower path-selected values through a validated edge-copy plan.</summary>
+    public static void Remove(MethodAnalysisContext method) => PhiLowering.Run(method);
 }

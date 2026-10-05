@@ -281,9 +281,11 @@ public sealed class Arm64FunctionBoundaryProber
         var proof = new Arm64NoReturnProof(Read, End, TerminalContract, exceptionRegions: Regions);
         var candidates = counts.Where(kv => kv.Value >= NoReturnMinimumSites).Select(kv => kv.Key).Order().ToArray();
         var result = candidates.Where(proof.Proves).ToHashSet();
-        var wrappers = new Arm64NoReturnProof(Read, End, TerminalContract, 512, Regions)
-            .ProveSmallWrappers(unwind.Frames).ToArray();
+        var wrapperProof = new Arm64NoReturnProof(Read, End, TerminalContract, 512, Regions);
+        var wrappers = wrapperProof.ProveSmallWrappers(unwind.Frames).ToArray();
         result.UnionWith(wrappers);
+        result.UnionWith(proof.ProvenEntries);
+        result.UnionWith(wrapperProof.ProvenEntries);
         Logger.VerboseNewline($"Proved {result.Count} noreturn targets from {candidates.Length} trailing-call candidates and {wrappers.Length} complete short FDE wrappers; normal and exception exits checked", "Arm64Probe");
         return result;
     }

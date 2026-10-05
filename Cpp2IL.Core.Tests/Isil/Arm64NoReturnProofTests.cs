@@ -58,6 +58,22 @@ public class Arm64NoReturnProofTests
         Assert.That(proof.Proves(0x1100), Is.True);
     }
 
+    [TestCase(false)] [TestCase(true)]
+    public void IndependentlyProvedCalleesAreRetainedEvenIfTheCandidateCanReturn(bool returningArm)
+    {
+        var proof=Proof(new()
+        {
+            [0x1000]=[returningArm?0xb4000040U:0xd503201fU,Branch(0x1004,0x1100,true),0xd65f03c0U],
+            [0x1100]=[Branch(0x1100,0x1200)],
+            [0x1200]=[Branch(0x1200,Terminal,true)]
+        });
+        Assert.That(proof.Proves(0x1000),Is.EqualTo(!returningArm));
+        Assert.That(proof.ProvenEntries.Contains(0x1100UL),Is.True);
+        Assert.That(proof.ProvenEntries.Contains(0x1200UL),Is.True);
+        Assert.That(proof.ProvenEntries.Contains(0x1000UL),Is.EqualTo(!returningArm));
+        Assert.That(proof.ProvenEntries.Contains(0x1008UL),Is.False);
+    }
+
     [Test]
     public void ReturningCallBeforeThrowDoesNotInvalidateTerminalCaller()
     {

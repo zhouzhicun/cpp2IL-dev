@@ -89,8 +89,7 @@ public static class TypeHierarchyCheckRecovery
                 var other = depthBlock.Successors.FirstOrDefault(s => !ReferenceEquals(s, entryBlock));
                 if (other != null && !ReferenceEquals(other, entryBlock))
                 {
-                    depthBlock.Successors.Remove(other);
-                    other.Predecessors.Remove(depthBlock);
+                    cfg.RemoveEdge(depthBlock, other);
                 }
 
                 depthTerminator.OpCode = OpCode.Jump;

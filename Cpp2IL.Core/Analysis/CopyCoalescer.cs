@@ -298,47 +298,7 @@ public static class CopyCoalescer
 
     private static LocalVariable? Defined(Instruction instruction) => instruction.Destination as LocalVariable;
 
-    private static IEnumerable<LocalVariable> Used(Instruction instruction)
-    {
-        var defined = Defined(instruction);
-
-        foreach (var operand in instruction.Operands)
-        {
-            switch (operand)
-            {
-                case LocalVariable local when !ReferenceEquals(local, defined):
-                    yield return local;
-                    break;
-                case MemoryOperand memory:
-                    if (memory.Base is LocalVariable memoryBase)
-                        yield return memoryBase;
-                    if (memory.Index is LocalVariable memoryIndex)
-                        yield return memoryIndex;
-                    break;
-                case FieldReference { Local: { } fieldLocal }:
-                    yield return fieldLocal;
-                    break;
-                case ArrayAccess array:
-                    yield return array.Array;
-                    foreach (var arrayIndex in OperandLocals.Read(array.Index)) yield return arrayIndex;
-                    break;
-                case ArrayLength length:
-                    yield return length.Array;
-                    break;
-                case AddressOf { Target: LocalVariable addressed }:
-                    yield return addressed;
-                    break;
-                // the owner of an addressed field, the array of an addressed element: read like the field itself
-                case AddressOf { Target: FieldReference { Local: { } addressedOwner } }:
-                    yield return addressedOwner;
-                    break;
-                case AddressOf { Target: ArrayAccess addressedElement }:
-                    yield return addressedElement.Array;
-                    foreach (var addressedIndex in OperandLocals.Read(addressedElement.Index)) yield return addressedIndex;
-                    break;
-            }
-        }
-    }
+    private static IEnumerable<LocalVariable> Used(Instruction instruction) => OperandLocals.ReadUses(instruction);
 
     private static void Rewrite(ISILControlFlowGraph cfg, DisjointSet groups, HashSet<Instruction> copyBarriers)
     {

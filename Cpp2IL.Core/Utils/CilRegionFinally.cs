@@ -13,6 +13,64 @@ namespace Cpp2IL.Core.Utils;
 /// </summary>
 internal static class CilRegionFinally
 {
+    /// <summary>Find the closest empty-stack dominator of all surviving protected
+    /// effects. Cold throws can be reached by a guard preceding the first emitted
+    /// protected call; physical instruction order cannot identify the try entry.</summary>
+    internal static CilInstruction? FindProtectedEntry(CilMethodBody body,IEnumerable<CilInstruction> protectedEffects)
+    {
+        if(body.ExceptionHandlers.Count!=0 || body.Instructions.Count is 0 or >65536)return null;
+        var code=body.Instructions.ToArray();var indices=new Dictionary<CilInstruction,int>(ReferenceEqualityComparer.Instance);
+        for(var n=0;n<code.Length;n++)if(!indices.TryAdd(code[n],n))return null;
+        if(!TryGraph(code,indices,out var graph,out _) || !TryHeights(body,code,graph,out var heights))return null;
+        var targets=protectedEffects.Where(indices.ContainsKey).Select(i=>indices[i]).Where(heights.ContainsKey).Distinct().ToArray();
+        if(targets.Length==0)return null;
+        var visited=new bool[code.Length];var postorder=new List<int>();var walk=new Stack<(int Node,int Child)>();
+        visited[0]=true;walk.Push((0,0));
+        while(walk.TryPop(out var step))
+        {
+            if(step.Child==graph[step.Node].Length){postorder.Add(step.Node);continue;}
+            walk.Push((step.Node,step.Child+1));var child=graph[step.Node][step.Child];
+            if(!visited[child]){visited[child]=true;walk.Push((child,0));}
+        }
+        postorder.Reverse();var rank=new int[code.Length];
+        for(var n=0;n<postorder.Count;n++)rank[postorder[n]]=n;
+        var predecessors=Enumerable.Range(0,code.Length).Select(_=>new List<int>()).ToArray();
+        foreach(var node in postorder)foreach(var child in graph[node])predecessors[child].Add(node);
+        var dominator=Enumerable.Repeat(-1,code.Length).ToArray();dominator[0]=0;var budget=4_000_000;
+        int Intersect(int a,int b)
+        {
+            while(a!=b)
+            {
+                if(--budget<0)return -1;
+                if(rank[a]>rank[b])a=dominator[a];else b=dominator[b];
+                if(a<0 || b<0)return -1;
+            }
+            return a;
+        }
+        var changed=true;
+        while(changed)
+        {
+            changed=false;
+            foreach(var node in postorder.Skip(1))
+            {
+                if(--budget<0)return null;
+                var incoming=predecessors[node].Where(p=>dominator[p]>=0).ToArray();
+                if(incoming.Length==0)continue;
+                var common=incoming[0];
+                foreach(var predecessor in incoming.Skip(1))if((common=Intersect(common,predecessor))<0)return null;
+                if(dominator[node]!=common){dominator[node]=common;changed=true;}
+            }
+        }
+        var entry=targets[0];
+        foreach(var target in targets.Skip(1))if((entry=Intersect(entry,target))<0)return null;
+        while(heights[entry]!=0)
+        {
+            if(entry==0 || dominator[entry]<0 || --budget<0)return null;
+            entry=dominator[entry];
+        }
+        return code[entry];
+    }
+
     internal static bool TryApply(CilMethodBody body, CilInstruction tryStart,
         CilInstruction cleanupStart, CilInstruction continuation,
         Action<IReadOnlyList<CilInstruction>>? mapAdditional = null,

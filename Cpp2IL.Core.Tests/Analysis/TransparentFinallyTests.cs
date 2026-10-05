@@ -52,17 +52,94 @@ public class TransparentFinallyTests
     private static List<Arm64Instruction> Decode(uint[] words)
         => Disassembler.Disassemble(words.SelectMany(BitConverter.GetBytes).ToArray(),At(0),new(true,true,false)).ToList();
     private static TransparentFinallyProof? Prove(uint[] words, ElfUnwindIndex.Frame? frame = null, bool empty = true,
-        bool metadata = true, bool resume = true, bool terminate = true)
+        bool metadata = true, bool resume = true, bool terminate = true,
+        Func<ulong,ulong,ulong,bool>? cleanup=null)
         => Arm64TransparentFinally.Describe(Decode(words),frame ?? Frame(),
             a => a switch { 0x4000=>"__cxa_begin_catch",0x5000=>"__cxa_end_catch",0x7000 when resume=>"_Unwind_Resume",_=>null },
             (a,t)=>a==0x6000 && t==0x9000,a=>terminate && a==0x8000,a=>empty && a==0x3000,
-            r=>r==Arm64Register.X23 ? 0xa000UL : null,a=>metadata && a==0xa000,a=>words[(a-At(0))/4]);
+            r=>r==Arm64Register.X23 ? 0xa000UL : null,a=>metadata && a==0xa000,a=>words[(a-At(0))/4],cleanup:cleanup);
+
+    [TestCase(-1)] [TestCase(16)] [TestCase(25)]
+    public void NonemptyCleanupRequiresEveryManagedForeignAndSecondaryCall(int rejectedCall)
+    {
+        var proof=Prove(Body(),empty:false,cleanup:(at,target,producer)=>
+            target==0x3000 && at!=At(rejectedCall) && producer==at-4);
+        Assert.That(proof!=null,Is.EqualTo(rejectedCall<0));
+        if(proof!=null)
+        {Assert.That(proof.EmptyCalls,Is.Empty);Assert.That(proof.CleanupCalls,Is.EqualTo(new[]{At(16),At(25)}));}
+    }
+
+    [TestCase(24,true)] [TestCase(12,false)] [TestCase(15,false)]
+    public void StackCleanupStoreMustFitCompleteValueLayout(int bytes,bool expected)
+    {
+        var code=Decode([0x12800008,0xb9000c08,0xd65f03c0]);
+        Assert.That(Arm64StackCleanupFinally.IsConstantFieldStore(code,bytes,out var offset,out var width),Is.EqualTo(expected));
+        if(expected){Assert.That(offset,Is.EqualTo(12));Assert.That(width,Is.EqualTo(4));}
+    }
+
+    [TestCase(0,0x12800000U)] // overwrites receiver
+    [TestCase(1,0xb9000c28U)] // another base
+    [TestCase(1,0xf9000c08U)] // wrong register width / footprint
+    [TestCase(2,0x94000000U)] // another call, not a leaf return
+    public void NonemptyCleanupContractRejectsChangedNativeEffects(int index,uint replacement)
+    {
+        uint[] words=[0x12800008,0xb9000c08,0xd65f03c0];words[index]=replacement;
+        Assert.That(Arm64StackCleanupFinally.IsConstantFieldStore(Decode(words),24,out _,out _),Is.False);
+    }
 
     [Test] public void ProvesManagedAndForeignPathsAndSecondaryCleanup()
     {
         var proof=Prove(Body()); Assert.That(proof,Is.Not.Null);
         Assert.That(proof!.LandingPads,Is.EqualTo(new[]{At(7)}));
         Assert.That(proof.EmptyCalls,Is.EqualTo(new[]{At(16),At(25)}));
+    }
+
+    [TestCase(false,false)] [TestCase(true,false)] [TestCase(true,true)]
+    public void PendingExceptionMaySpillOnlyThroughIndependentlyProvenPrivateCells(bool privateCell,bool unknownHandlerRead)
+    {
+        uint[] words=[0xd10083ff,Bl(1,0x2000),0x910083ff,0xd65f03c0,
+            0x7100043f,0xaa0003f5,0x54000181,0xaa1503e0,Bl(8,0x4000),0xf9400008,0xf90003e8,Bl(11,0x5000),
+            0x910023e0,Bl(13,0x3000),0xf94003e0,Bl(15,0x6000),0xd503201f,0xd503201f,
+            0xf90003ff,0xaa0003f5,0x910023e0,Bl(21,0x3000),0xf94003e8,
+            0xb5000068,0xaa1503e0,Bl(25,0x7000),0xf94003e0,Bl(27,0x6000),Bl(28,0x8000)];
+        var frame=Frame() with {End=At(words.Length),CallSites=[new(At(1),At(2),At(4),3),
+            new(At(11),At(12),At(19),0),new(At(20),At(22),At(28),5),new(At(26),At(28),At(28),5)]};
+        if(unknownHandlerRead)words[12]=0xf9400120; // ldr x0,[x9], not a proved exception cell
+        var code=Decode(words);
+        var calls=code.Where(i=>i.Mnemonic==Arm64Mnemonic.BL).ToDictionary(i=>i.Address,i=>new NativeExceptionCall(i.Address,i.BranchTarget,false,
+            i.BranchTarget switch{0x6000=>NativeExceptionOperation.Throw,0x7000=>NativeExceptionOperation.ResumeUnwind,
+                0x8000=>NativeExceptionOperation.Terminate,_=>(NativeExceptionOperation?)null},NativeExceptionRoute.Caller,null));
+        var graph=NativeExceptionRegionGraph.Describe(frame,null,code,calls);
+        var cells=NativeExceptionStackFrame.Describe(code,graph,a=>words[(a-At(0))/4],_=>null,(_,_,_)=>false,returnsVoid:true,normalOnly:true);
+        Assert.That(cells,Is.Not.Null);
+        var proof=Arm64TransparentFinally.Describe(code,frame,
+            a=>a switch{0x4000=>"__cxa_begin_catch",0x5000=>"__cxa_end_catch",0x7000=>"_Unwind_Resume",_=>null},
+            (a,t)=>a==0x6000&&t==0x9000,a=>a==0x8000,a=>a==0x3000,_=>null,_=>false,a=>words[(a-At(0))/4],
+            privateStackCell:a=>privateCell?cells!.Cell(a):null);
+        Assert.That(proof,privateCell&&!unknownHandlerRead?Is.Not.Null:Is.Null);
+        if(proof!=null)Assert.That(proof.EmptyCalls,Is.EqualTo(new[]{At(13),At(21)}));
+    }
+
+    [TestCase(false)] [TestCase(true)]
+    public void CompletedSemanticCandidateStillRequiresEveryCellToBePrivate(bool allPrivate)
+    {
+        var proof=Prove(Body());Assert.That(proof,Is.Not.Null);
+        var checkedCells=new List<ulong>();
+        var result=Arm64TransparentFinally.ValidateStackCells(proof,new Dictionary<ulong,long>{{At(0),-32},{At(1),-24}},at=>
+        {
+            checkedCells.Add(at);return at==At(0)?-32:allPrivate?-24:null;
+        });
+        Assert.That(result,allPrivate?Is.SameAs(proof):Is.Null);
+        Assert.That(checkedCells,Is.EqualTo(new[]{At(0),At(1)}));
+    }
+
+    [Test]
+    public void UnsupportedCleanupDoesNotRunExpensiveFrameIsolation()
+    {
+        var proof=Prove(Body(),empty:false);Assert.That(proof,Is.Null);
+        var called=false;
+        var result=Arm64TransparentFinally.ValidateStackCells(proof,new Dictionary<ulong,long>{{At(0),-32}},_=>{called=true;return -32;});
+        Assert.That(result,Is.Null);Assert.That(called,Is.False);
     }
 
     [TestCase(false)] [TestCase(true)]

@@ -65,7 +65,7 @@ internal static class ArrayPointerInductionRecovery
                                 || reader.NativeMemoryAccess is { Ordered: true }) valid = false;
                             accesses.Add((reader, i));
                         }
-                        else if (MatchContext.ReadLocals(new Instruction(-1, OpCode.Return, operand)).Contains(pointer))
+                        else if (OperandLocals.Read(operand).Contains(pointer))
                             valid = false;
                     }
                 }
@@ -129,7 +129,7 @@ internal static class ArrayPointerInductionRecovery
                     accesses.Add((reader, n, path[0].Field, checked((int)fieldOffset)));
                     seen = true;
                 }
-                else if (MatchContext.ReadLocals(new Instruction(-1, OpCode.Return, operand)).Contains(pointer))
+                else if (OperandLocals.Read(operand).Contains(pointer))
                     return false;
             }
             if (!seen) return false;

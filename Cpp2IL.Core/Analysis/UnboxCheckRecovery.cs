@@ -64,8 +64,7 @@ public static class UnboxCheckRecovery
             jump.SetOperands();
             if (!ReferenceEquals(proceed, fallthrough))
                 block.Instructions.Add(new Instruction(-1, OpCode.Jump, proceed));
-            block.Successors.Remove(mismatch);
-            mismatch.Predecessors.Remove(block);
+            cfg.RemoveEdge(block, mismatch);
             block.CalculateBlockType();
 
             // and the helper call on the same object is the typed unbox

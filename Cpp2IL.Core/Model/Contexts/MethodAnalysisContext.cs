@@ -377,8 +377,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (ConvertedIsil.Count == 0)
             return; //Nothing to do, empty function
 
-        if (Environment.GetEnvironmentVariable("CPP2IL_PRESERVE_INSTRUCTION_EVIDENCE") == "1")
-            InstructionEvidence = new(ConvertedIsil, RawBytes.ToArray());
+        // Evidence is an input to recognition, not a debug mode. Only verbose rewrite
+        // history is optional; no later pass can erase the initial native/ISIL snapshot.
+        InstructionEvidence = new(ConvertedIsil, RawBytes.ToArray(),
+            recordHistory: Environment.GetEnvironmentVariable("CPP2IL_PRESERVE_INSTRUCTION_EVIDENCE") == "1"
+                || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CPP2IL_EVIDENCE_DIRECTORY")));
         ManagedCatchRecovery.Prepare(this);
         ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil);
 
@@ -441,6 +444,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Phi removal leaves a copy per merged version, most of which can share one local
         CopyCoalescer.Run(this);
         Analysis.LocalVariables.Watch(this, "CopyCoalescer.Run");
+        ScopedValueRecovery.Run(this);
+        Analysis.LocalVariables.Watch(this, "ScopedValueRecovery.Run");
 
         // Now out of SSA: clean up the per-edge copies that phi removal introduced (a local can have
         // several definitions merging at a join here, so this pass propagates conservatively), then

@@ -290,8 +290,7 @@ public static class CollectionIdiomRecovery
             else
                 terminator.SetOperands();
 
-            guard.Successors.Remove(throwBlock);
-            throwBlock.Predecessors.Remove(guard);
+            cfg.RemoveEdge(guard, throwBlock);
             guard.CalculateBlockType();
             changed = true;
         }

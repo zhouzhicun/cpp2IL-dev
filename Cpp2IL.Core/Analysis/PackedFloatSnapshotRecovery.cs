@@ -413,7 +413,7 @@ internal static class PackedFloatSnapshotRecovery
                     if (i < first || !Same(callee.Parameters[i - first].ParameterType)) return false;
                     found = true;
                 }
-                else if (MatchContext.ReadLocals(new(-1, OpCode.Return, reader.Operands[i])).Contains(node.Result)) return false;
+                else if (OperandLocals.Read(reader.Operands[i]).Contains(node.Result)) return false;
             }
             return found;
         }
@@ -615,7 +615,7 @@ internal static class PackedFloatSnapshotRecovery
                 if (FrameSlots.OffsetOf(local) != null) frames.Add(local);
             }
             else if (operand is StackOffset
-                || MatchContext.ReadLocals(new(-1, OpCode.Return, operand)).Any(l => FrameSlots.OffsetOf(l) != null))
+                || OperandLocals.Read(operand).Any(l => FrameSlots.OffsetOf(l) != null))
                 return [];
         }
         bool Word(Instruction instruction) => instruction is { OpCode: OpCode.Move, MemoryAccessSize: 8, AggregateStoreSize: 0 }

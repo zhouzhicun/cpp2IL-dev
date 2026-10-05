@@ -20,6 +20,7 @@
         <Content Include="Fixtures/catch-return.arm64.hex" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Analysis/Fixtures/unwind-ndk29.json" Link="Fixtures/unwind-ndk29.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/transparent-finally.json" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Fixtures/direct-monitor-finally.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/arm64-integer-oracle.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/arm64-float-oracle.json" CopyToOutputDirectory="PreserveNewest" />
         <Content Include="Fixtures/arm64-fabd-oracle.json" CopyToOutputDirectory="PreserveNewest" />

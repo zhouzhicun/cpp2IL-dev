@@ -63,7 +63,7 @@ internal static class ReferenceSnapshotTyping
             var parameters = first + (callee.IsStatic ? 0 : 1);
             for (var i = first; i < instruction.Operands.Count; i++)
             {
-                if (!MatchContext.ReadLocals(new Instruction(-1, OpCode.Return, instruction.Operands[i])).Contains(local)) continue;
+                if (!OperandLocals.Read(instruction.Operands[i]).Contains(local)) continue;
                 if (!ReferenceEquals(instruction.Operands[i], local)) return false;
                 if (!callee.IsStatic && i == first) { if (!ReferenceType(callee.DeclaringType)) return false; }
                 else if (i - parameters >= callee.Parameters.Count || !ReferenceType(callee.Parameters[i - parameters].ParameterType)) return false;

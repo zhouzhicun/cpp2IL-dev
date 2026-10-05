@@ -307,6 +307,16 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
         return segment != null && (segment.Flags & ElfProgramHeaderFlags.PF_W) == 0;
     }
 
+    /// <summary>Checks one complete loaded memory interval, including zero-filled
+    /// BSS. This does not make BSS bytes readable from the file.</summary>
+    public bool IsMappedVirtualRange(ulong address, ulong width)
+    {
+        if (width == 0 || address > ulong.MaxValue - width) return false;
+        return _elfProgramHeaderEntries.Any(p => p.Type == ElfProgramEntryType.PT_LOAD
+            && p.VirtualSize <= ulong.MaxValue - p.VirtualAddress
+            && address >= p.VirtualAddress && address + width <= p.VirtualAddress + p.VirtualSize);
+    }
+
     /// <summary>ELF pointers protected after relocation, including PT_GNU_RELRO.</summary>
     public bool IsRelocationReadOnlyRange(ulong address, uint width)
     {

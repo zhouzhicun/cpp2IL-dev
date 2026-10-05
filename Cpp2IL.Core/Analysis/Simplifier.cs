@@ -221,7 +221,7 @@ public static class Simplifier
             // First establish availability on every path, before changing operands. A saved value
             // ceases to equal its expression when memory or any expression input changes. A join
             // reached through even one invalidated path must retain the snapshot.
-            var inputs = MatchContext.ReadLocals(new Instruction(-1, OpCode.Return, replacement)).ToHashSet();
+            var inputs = OperandLocals.Read(replacement).ToHashSet();
             var readsMemory = replacement is MemoryOperand or FieldReference or ArrayAccess or ArrayLength;
             var visited = new HashSet<(Block, int, bool)>();
             var remaining = new Stack<(Block Block, int Index, bool Invalid)>();

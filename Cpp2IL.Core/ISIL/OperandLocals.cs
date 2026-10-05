@@ -7,6 +7,17 @@ namespace Cpp2IL.Core.ISIL;
 // live dependencies too; a shallow operand scan can silently discard them.
 internal static class OperandLocals
 {
+    internal static IEnumerable<LocalVariable> ReadUses(Instruction instruction)
+    {
+        var destinationIndex = instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
+        for (var index = 0; index < instruction.Operands.Count; index++)
+        {
+            var operand = instruction.Operands[index];
+            if (index == destinationIndex && operand is LocalVariable && ReferenceEquals(operand, instruction.Destination)) continue;
+            foreach (var local in Read(operand)) yield return local;
+        }
+    }
+
     internal static IEnumerable<LocalVariable> Read(IOperand operand)
     {
         switch (operand)

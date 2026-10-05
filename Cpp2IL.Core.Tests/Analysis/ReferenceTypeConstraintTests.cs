@@ -352,6 +352,24 @@ public class ReferenceTypeConstraintTests
     }
 
     [Test]
+    public void MixedMetadataDefinitionBlocksConsumerTypingAcrossCopies()
+    {
+        var owner = Type("Owner");
+        var target = owner.InjectMethodContext("Target", _app.SystemTypes.SystemVoidType, MethodAttributes.Static);
+        var mixed = L("mixed"); var copy = L("copy"); var unknown = L("unknown");
+        var flow = Flow(new(0, OpCode.Move, mixed, new RuntimeMethodInfoAnalysisContext(target, owner.DeclaringAssembly)),
+            new(1, OpCode.Move, mixed, unknown), new(2, OpCode.Move, copy, mixed),
+            new(3, OpCode.CallVoid, Consume(new SzArrayTypeAnalysisContext(_app.SystemTypes.SystemStringType)), copy), new(4, OpCode.Return));
+        MetadataHandleSeeds.Run(flow);
+        ReferenceTypeConstraints.Run(flow);
+        foreach (var local in new[] { mixed, copy, unknown })
+        {
+            Assert.That(local.Type, Is.Null);
+            Assert.That(local.ReferenceTypeResolution, Is.Null);
+        }
+    }
+
+    [Test]
     public void PhiOfMetadataHandlesCannotBecomeACallReceiver()
     {
         var klass = new RuntimeClassTypeAnalysisContext(Type("Represented"), _app.Assemblies.First());

@@ -1,0 +1,118 @@
+{
+  "frame": {
+    "RecordAddress": 12455328,
+    "Start": 15043140,
+    "End": 15043556,
+    "Lsda": 7986744,
+    "CallSites": [
+      {
+        "Start": 15043140,
+        "End": 15043240,
+        "LandingPad": 0,
+        "Action": 0,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 15043240,
+        "End": 15043272,
+        "LandingPad": 15043464,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 15043352,
+        "End": 15043392,
+        "LandingPad": 15043468,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 15043392,
+        "End": 15043456,
+        "LandingPad": 0,
+        "Action": 0,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 15043456,
+        "End": 15043464,
+        "LandingPad": 15043468,
+        "Action": 3,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 15043464,
+        "End": 15043492,
+        "LandingPad": 0,
+        "Action": 0,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 15043492,
+        "End": 15043496,
+        "LandingPad": 15043508,
+        "Action": 0,
+        "IsCleanupOnly": true
+      },
+      {
+        "Start": 15043520,
+        "End": 15043532,
+        "LandingPad": 15043552,
+        "Action": 5,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 15043532,
+        "End": 15043544,
+        "LandingPad": 0,
+        "Action": 0,
+        "IsCleanupOnly": false
+      },
+      {
+        "Start": 15043544,
+        "End": 15043552,
+        "LandingPad": 15043552,
+        "Action": 5,
+        "IsCleanupOnly": false
+      }
+    ],
+    "ExceptionDataIssue": null,
+    "ActionChains": {
+      "3": [
+        {
+          "Address": 7986805,
+          "TypeFilter": 1,
+          "NextDisplacement": -3,
+          "TypeInfo": 33051624,
+          "IsCleanup": false,
+          "IsCatchAll": false
+        },
+        {
+          "Address": 7986803,
+          "TypeFilter": 0,
+          "NextDisplacement": 0,
+          "TypeInfo": null,
+          "IsCleanup": true,
+          "IsCatchAll": false
+        }
+      ],
+      "5": [
+        {
+          "Address": 7986807,
+          "TypeFilter": 2,
+          "NextDisplacement": 0,
+          "TypeInfo": 0,
+          "IsCleanup": false,
+          "IsCatchAll": true
+        }
+      ]
+    },
+    "ActionDataIssue": null,
+    "Personality": {
+      "Address": 14949568,
+      "IndirectSlot": 34352512,
+      "Issue": null
+    }
+  },
+  "rawHex": "FFC300D1FE5701A9F44F02A9D39C00907591009068CE4939B5EA46F9F40300AA28010037609100B0003843F9C121FC976091009000E846F9BE21FC972800805268CE0939A00240F908E040B9680000350622FC97A00240F9085C40F9130540F9FF330039E1330091E00313AAE2031FAA9BB52694A00240F908E040B968000035FA21FC97A00240F9085C40F9000540F9600500B4699100B0293943F90A1C40B9080840F9290140F94A0500110A1C00B9880400B40A1880B90B1940B95F010B6B2201005449050011080D0A8B091800B9140D02F8E00308AAE10314AA7E21FC9706000014281140F9086140F9023940F9E10314AA28B51194A521FC97A80240F9F4031FAA085D40F91F410039E833403988000034E00313AAE1031FAA9DC02694B40000B5F44F42A9FE5741A9FFC30091C0035FD6E00314AA1222FC971322FC971222FC9701000014F50300AA3F040071C1000054E00315AA59994494140040F95B994494EAFFFF17F4031FAA02000014F50300AAE833403988000034E00313AAE1031FAA83C02694740000B5E00315AABEB0FF97E00314AAFA21FC97370AF797"
+}

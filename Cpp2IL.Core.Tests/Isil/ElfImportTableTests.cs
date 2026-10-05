@@ -71,4 +71,19 @@ public class ElfImportTableTests
         var elf = new ElfFile(stream);
         Assert.That(elf.GetImportNameForGotEntry(0xe00),Is.Null);
     }
+
+    [TestCase(0UL)] [TestCase(0x10000UL)]
+    public void BssIsMappedMemoryWithoutBecomingFileBacked(ulong imageBase)
+    {
+        var image=Image(imageBase,true);
+        BitConverter.GetBytes(0x3000UL).CopyTo(image,64+40); // PT_LOAD p_memsz exceeds p_filesz
+        using var stream=new MemoryStream(image,0,image.Length,true,true);
+        var elf=new ElfFile(stream);
+        Assert.That(elf.IsMappedVirtualRange(imageBase+0x2ff8,8),Is.True);
+        Assert.That(elf.TryMapVirtualAddressToRaw(imageBase+0x2ff8,out _),Is.False);
+        Assert.That(elf.IsMappedVirtualRange(imageBase+0x2ff8,9),Is.False);
+        Assert.That(elf.IsMappedVirtualRange(imageBase+0x3000,1),Is.False);
+        Assert.That(elf.IsMappedVirtualRange(ulong.MaxValue-3,8),Is.False);
+        Assert.That(elf.IsMappedVirtualRange(imageBase,0),Is.False);
+    }
 }

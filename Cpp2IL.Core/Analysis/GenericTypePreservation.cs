@@ -3,6 +3,7 @@ using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -48,7 +49,7 @@ public static class GenericTypePreservation
 
             // the result local may already carry the shared body's erased return type (object/T): the exact one wins
             if (instruction.OpCode == OpCode.Call && instruction.Operands.Count > 1 && instruction.Operands[1] is LocalVariable result
-                && (result.Type == null || ReferenceEquals(result.Type, target.ReturnType) || result.Type.FullName == "System.Object")
+                && (result.Type == null || TypeIdentity.Same(result.Type, target.ReturnType) || result.Type.FullName == "System.Object")
                 && !refined.IsVoid && refined.ReturnType is { } exactReturn && exactReturn.FullName != "System.Object")
                 result.Type = exactReturn;
 
@@ -96,29 +97,22 @@ public static class GenericTypePreservation
         if (receiverIndex >= call.Operands.Count)
             return null;
 
-        var receiverType = StaticTypeOf(call.Operands[receiverIndex]);
-        TypeAnalysisContext genericType;
+        var baseMethod = target.BaseMethodContext;
+        if (baseMethod.DeclaringType is not { } declaringType || StaticTypeOf(call.Operands[receiverIndex]) is not { } actualReceiver)
+            return null;
+        var receiverType = GenericReceiverContract.Resolve(actualReceiver, declaringType);
         IReadOnlyList<TypeAnalysisContext> arguments;
         if (receiverType is GenericInstanceTypeAnalysisContext instance)
         {
-            genericType = instance.GenericType;
             arguments = instance.GenericArguments;
         }
         else if (receiverType is { GenericParameters.Count: > 0 } definition)
         {
             // The implicit `this` of an open generic method is the definition,
             // not a separately allocated GenericInstanceTypeAnalysisContext.
-            genericType = definition;
             arguments = definition.GenericParameters.Cast<TypeAnalysisContext>().ToArray();
         }
         else return null;
-
-        var baseMethod = target.BaseMethodContext;
-        if (baseMethod.DeclaringType is not { } declaringType)
-            return null;
-
-        if (!ReferenceEquals(genericType, declaringType) && (genericType.Definition == null || genericType.Definition != declaringType.Definition))
-            return null;
 
         if (!IsRefinement(target.TypeGenericParameters, arguments)
             && !IsOpenCallerRebinding(caller, target.TypeGenericParameters, arguments))

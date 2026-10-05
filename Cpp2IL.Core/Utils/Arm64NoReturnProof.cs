@@ -18,6 +18,10 @@ internal sealed class Arm64NoReturnProof(
     Func<ulong, IReadOnlyList<ElfUnwindIndex.CallSite>?>? exceptionRegions = null)
 {
     private readonly HashSet<ulong> _proved = [];
+    // Every member completed its own normal and exceptional exit proof. Expose
+    // a snapshot so callers can retain proved helper dependencies as well as
+    // the original candidate, without treating visited functions as terminal.
+    internal IReadOnlyCollection<ulong> ProvenEntries => _proved.ToArray();
     private sealed class Node
     {
         internal readonly List<ulong> Successors = [];

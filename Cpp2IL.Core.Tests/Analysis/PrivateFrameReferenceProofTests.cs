@@ -192,6 +192,49 @@ public class PrivateFrameReferenceProofTests
         finally { if (Monitor.IsEntered(original)) Monitor.Exit(original); }
     }
 
+    [TestCase(false)] [TestCase(true)]
+    public void DirectContractUsesCapturedReceiverForEnterAndExit(bool throws)
+    {
+        var f = Create();
+        foreach (var instruction in new[] { f.Take, f.Save, f.Reload, f.Read })
+        {
+            foreach (var block in f.Method.ControlFlowGraph!.Blocks) block.Instructions.Remove(instruction);
+            foreach (var cil in f.Generated[instruction]) f.Definition.CilMethodBody!.Instructions.Remove(cil);
+            f.Generated.Remove(instruction);
+        }
+        f.Exit.SetOperand(1, f.Root);
+        f.Generated[f.Exit][0].Operand = f.Definition.CilMethodBody!.LocalVariables[0];
+        Assert.That(Arm64MonitorFinally.TryApplyManaged(f.Method, f.Definition, f.Generated,
+            f.Native with { CompleteNativeContract = true }), Is.True);
+        Assert.That(f.Generated[f.Enter][0].Operand, Is.SameAs(f.Generated[f.Exit][0].Operand));
+        var (run, field) = Compile(f);
+        var original = new object(); var replacement = new object(); var error = new ApplicationException("body");
+        field.SetValue(null, original);
+        Action work = () =>
+        {
+            Assert.That(Monitor.IsEntered(original), Is.True);
+            field.SetValue(null, replacement);
+            if (throws) throw error;
+        };
+        try
+        {
+            if (throws) Assert.That(Assert.Throws<TargetInvocationException>(() => run.Invoke(null, [work]))!.InnerException, Is.SameAs(error));
+            else run.Invoke(null, [work]);
+            Assert.That(Monitor.IsEntered(original), Is.False);
+            Assert.That(Monitor.IsEntered(replacement), Is.False);
+        }
+        finally { if (Monitor.IsEntered(original)) Monitor.Exit(original); }
+    }
+
+    [Test]
+    public void DirectContractRejectsReceiverOnlyLoadedInsideCleanup()
+    {
+        var f = Create();
+        Assert.That(Arm64MonitorFinally.TryApplyManaged(f.Method, f.Definition, f.Generated,
+            f.Native with { CompleteNativeContract = true }), Is.False);
+        Assert.That(f.Definition.CilMethodBody!.ExceptionHandlers, Is.Empty);
+    }
+
     [Test]
     public void FailureInEnterUsesAlreadyInitializedSavedPointerAndFalseFlag()
     {

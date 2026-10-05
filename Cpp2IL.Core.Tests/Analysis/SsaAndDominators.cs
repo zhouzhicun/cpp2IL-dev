@@ -123,6 +123,31 @@ public class SsaAndDominators
         Assert.That(((Register)useOfX.Operands[1]).Version, Is.EqualTo(phiResult.Version));
     }
 
+    [TestCase(false)] [TestCase(true)]
+    public void BlockTemporaryDoesNotJoinWhenItIsDeadOrOverwrittenBeforeUse(bool overwritten)
+    {
+        var body=Diamond();var temporary=new Register(null,"temporary");
+        body[2].SetOperands(temporary,new Immediate(1));body[4].SetOperands(temporary,new Immediate(2));
+        body[5].SetOperands(temporary,new Immediate(3));
+        body[6].SetOperands(overwritten?temporary:new Immediate(17));
+        var graph=BuildGraph(body);SsaForm.Build(graph,new DominatorInfo(graph));
+        Assert.That(Phis(graph),Is.Empty);
+        if(overwritten) Assert.That(body[6].Operands[0],Is.EqualTo(body[5].Destination));
+    }
+
+    [Test]
+    public void MergeKeepsAnIncomingReadBeforeWriteAndAnAddressBase()
+    {
+        var body=Diamond();var x=new Register(null,"x");
+        body[5].OpCode=OpCode.Add;body[5].SetOperands(x,x,new Immediate(3));body[6].SetOperands(x);
+        var graph=BuildGraph(body);SsaForm.Build(graph,new DominatorInfo(graph));
+        var phi=Phis(graph).Single();Assert.That(body[5].Operands[1],Is.EqualTo(phi.Destination));
+        Assert.That(body[6].Operands[0],Is.EqualTo(body[5].Destination));
+        var other=Diamond();other[5].SetOperand(1,new MemoryOperand(new Register(null,"x"),addend:8));
+        var pointerGraph=BuildGraph(other);SsaForm.Build(pointerGraph,new DominatorInfo(pointerGraph));
+        Assert.That(((MemoryOperand)other[5].Operands[1]).Base,Is.EqualTo(Phis(pointerGraph).Single().Destination));
+    }
+
     [Test]
     public void LoopInsertsHeaderPhiForCarriedVariable()
     {

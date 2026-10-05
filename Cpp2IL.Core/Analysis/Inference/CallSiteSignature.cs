@@ -15,6 +15,11 @@ internal readonly record struct CallSiteSignature(MethodAnalysisContext Method, 
         var first = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
         var receiverArguments = !method.IsStatic && first < instruction.Operands.Count
             ? LocalVariables.ReceiverInstantiation(method, instruction.Operands[first]) : null;
+        // An unbound declaring T belongs to the callee, not the caller. A missing
+        // or ambiguous receiver contract cannot type results/ref storage with it.
+        if (!method.IsStatic && method is not ConcreteGenericMethodAnalysisContext
+            && method.DeclaringType is { GenericParameters.Count: > 0 } && receiverArguments == null)
+            return null;
         return new(method, receiverArguments);
     }
 

@@ -12,36 +12,45 @@ using Disarm.InternalDisassembly;
 namespace Cpp2IL.Core.Utils;
 
 internal sealed record MonitorFinallyProof(ulong Enter, ulong Cleanup, ulong Exit, ulong Continuation,
-    ulong LandingPad, long LockTakenSlot, long ObjectAddressSlot);
+    ulong LandingPad, long LockTakenSlot, long ObjectAddressSlot)
+{
+    internal bool CompleteNativeContract { get; init; }
+}
 
 /// <summary>Recover the managed lock cleanup from its LSDA path and shared native cleanup block.</summary>
-internal static class Arm64MonitorFinally
+internal static partial class Arm64MonitorFinally
 {
-    internal static void Apply(MethodAnalysisContext method, MethodDefinition definition,
+    internal static bool Apply(MethodAnalysisContext method, MethodDefinition definition,
         Dictionary<Instruction, List<CilInstruction>> generated)
     {
         // Most methods have no monitor calls; do not disassemble their native bodies again.
         var enters = generated.Keys.Where(i => i.IsCall && i.Operands[0] is MethodAnalysisContext m && Monitor(m, true)).ToArray();
         if (enters.Length != 1 || method.NativeUnwindIssue != null || method.NativeUnwindInfo is not { } frame
             || frame.End <= frame.Start || frame.End - frame.Start > 16384
-            || method.RawBytes.Length != (int)(frame.End - frame.Start) || definition.CilMethodBody == null) return;
+            || method.RawBytes.Length != (int)(frame.End - frame.Start) || definition.CilMethodBody == null) return false;
         var app = method.AppContext;
         var trace = Environment.GetEnvironmentVariable("CPP2IL_TRACE_MONITOR_FINALLY") == "1";
         void Trace(string text) { if (trace) Logging.Logger.InfoNewline($"0x{method.UnderlyingPointer:X}: {text}", "MonitorFinally"); }
         string? Name(ulong at) => app.Binary.TryGetExportedFunctionName(at, out var n) ? n : Arm64ImportResolver.GetImportName(app, at);
         if (frame.Personality is not { Issue: null } personality
-            || (Name(personality.Address) ?? app.Binary.GetImportNameForGotEntry(personality.IndirectSlot)) != "__gxx_personality_v0") return;
+            || (Name(personality.Address) ?? app.Binary.GetImportNameForGotEntry(personality.IndirectSlot)) != "__gxx_personality_v0") return false;
         List<Arm64Instruction> code;
         try { code = Disassembler.Disassemble(method.RawBytes.ToArray(), frame.Start, new(true, true, false)).ToList(); }
-        catch { return; }
+        catch { return false; }
         bool IsMonitor(ulong at, bool enter) => app.MethodsByAddress.TryGetValue(at, out var methods)
             && methods.Count != 0 && methods.All(m => Monitor(m, enter));
         var proof = Describe(code, frame, Name, IsMonitor,
             (at, type) => Arm64ExceptionRethrowProof.Find(app, at, type) != null,
-            at => Arm64FunctionBoundaryProber.GetOrCreate(app).IsNoReturnTarget(at), trace ? Trace : null);
+            at => Arm64FunctionBoundaryProber.GetOrCreate(app).IsNoReturnTarget(at), trace ? Trace : null)
+            ?? DescribeDirect(code,frame,Name,IsMonitor,
+                (at,type)=>Arm64ExceptionRethrowProof.Find(app,at,type)!=null,
+                at=>Arm64ExceptionRuntimeProof.Find(app,at)?.Operation==NativeExceptionOperation.ResumeUnwind,
+                at=>Arm64ExceptionRuntimeProof.Find(app,at)?.Operation==NativeExceptionOperation.BeginCatchAndTerminate,
+                at=>Arm64FunctionBoundaryProber.GetOrCreate(app).IsNoReturnTarget(at),
+                at=>BitConverter.ToUInt32(method.RawBytes.AsSpan().Slice((int)(at-frame.Start),4)));
         Trace($"native proof: {proof}");
-        if (proof == null || enters[0].Address != proof.Enter) return;
-        TryApplyManaged(method, definition, generated, proof, trace ? Trace : null);
+        if (proof == null || enters[0].Address != proof.Enter) return false;
+        return TryApplyManaged(method, definition, generated, proof, trace ? Trace : null) && proof.CompleteNativeContract;
     }
 
     // Native exception ownership is proved by Describe before reaching this stage. Kept
@@ -75,7 +84,7 @@ internal static class Arm64MonitorFinally
             || graph.Instructions.Count(i => ReferenceEquals(i.Destination, flag)) != 1
             || graph.Instructions.Any(i => !ReferenceEquals(i, enter) && i.Operands.Any(o => o is AddressOf { Target: LocalVariable l }
                 && ReferenceEquals(l, flag)))) return false;
-        if (capture is { OpCode: OpCode.Move, Operands: [_, var value] } && SameValue(value, owner)
+        if (capture is { OpCode: OpCode.Move, Operands: [_, var value] } && (SameValue(value, owner) || ReferenceEquals(owner,captured))
             && graph.Instructions.Count(i => ReferenceEquals(i.Destination, captured)) == 1
             && !graph.Instructions.Any(i => i.Operands.Any(o => o is AddressOf { Target: LocalVariable l }
                 && ReferenceEquals(l, captured))))
@@ -84,6 +93,8 @@ internal static class Arm64MonitorFinally
         }
         else
         {
+            // A cleanup-only reload is not available at Enter.
+            if (proof.CompleteNativeContract) return false;
             var saved = PrivateFrameReferenceProof.Find(method, enter, cleanup[0].Key, exit[0], captured,
                 new PrivateFrameAddressUse(enter, flag, 1));
             if (saved == null || !SameCapturedOwner(method, saved.Capture, owner, enter))
@@ -94,10 +105,26 @@ internal static class Arm64MonitorFinally
             // them with a protected-body temporary would be invalid on an exceptional edge.
         }
         trace?.Invoke("cleanup input proof");
+        // Native direct-lock proof establishes that Enter and Exit consume the
+        // same captured register. Do not re-read a mutable static field for Enter
+        // after coalescing has expanded its owner expression.
+        CilInstruction? receiverLoad=null;
+        if(proof.CompleteNativeContract)
+        {
+            var enterCode=generated[enter];var exitCode=generated[exit[0]];
+            if(enterCode.Count!=3 || exitCode.Count!=2
+                || enterCode[0].OpCode.Code is not (CilCode.Ldloc or CilCode.Ldloc_S or CilCode.Ldsfld)
+                || exitCode[0].OpCode.Code is not (CilCode.Ldloc or CilCode.Ldloc_S))return false;
+            receiverLoad=exitCode[0];
+        }
         var applied = CilRegionFinally.TryApply(definition.CilMethodBody, generated[enters[0]][0], cleanup[0].Value[0], continuation[0].Value[0]);
         trace?.Invoke($"CIL applied: {applied}");
         if (applied)
+        {
+            if(receiverLoad!=null)
+            {generated[enter][0].OpCode=receiverLoad.OpCode;generated[enter][0].Operand=receiverLoad.Operand;}
             method.PutExtraData("NativeMonitorFinallyProof", proof);
+        }
         // This restores the verified managed path. Foreign unwinding through the native
         // cleanup helper and its terminate region still requires a separate proof; keep
         // NativeExceptionDiagnostics until the entire native exception contract is covered.

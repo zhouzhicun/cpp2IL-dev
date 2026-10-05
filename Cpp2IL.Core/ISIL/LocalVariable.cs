@@ -19,7 +19,7 @@ public class LocalVariable(string name, Register register, TypeAnalysisContext? 
                 return;
             // a fresh context object for the same type (a generic instantiation or handle type built again by a
             // repeated pass) is not a change of type
-            var same = field != null && value != null && field.GetType() == value.GetType() && field.FullName == value.FullName;
+            var same = Utils.TypeIdentity.Same(field, value);
             field = value;
             if (!same)
                 Analysis.Pipeline.AnalysisMutation.Note();

@@ -22,5 +22,6 @@ __pycache__/
 
 # Local binary and generated test inputs are not part of the source publication.
 TestFiles/
-Cpp2IL.Core.Tests/Fixtures/
+Cpp2IL.Core.Tests/Fixtures/*
+!Cpp2IL.Core.Tests/Fixtures/direct-monitor-finally.json
 Cpp2IL.Plugin.OrbisPkg/Deps/

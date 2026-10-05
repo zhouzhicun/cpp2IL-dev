@@ -8,6 +8,53 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public class ExceptionRuntimeProofTests
 {
+    [TestCase(false)] [TestCase(true)]
+    public void ResolvesMultipleCallAndTailWrappersAndPublishesProvenSuffixes(bool stripped)
+    {
+        const ulong end=0xD000;
+        IReadOnlyList<Arm64Instruction> Read(ulong at) => at == end ? []
+            : Decode((at/0x1000)%2==0 ? [0x14000400U] : [0xf81f0ffeU,0x940003ffU],at);
+        var proofs=new Dictionary<ulong,ExceptionRuntimeProof>();var nativeChecks=new List<ulong>();
+        var proof=Arm64ExceptionRuntimeProof.Describe(0x1000,Read,
+            at=>!stripped&&at==end?"_Unwind_Resume":null,
+            at=>{nativeChecks.Add(at);return stripped&&at==end;},p=>proofs.Add(p.Entry,p));
+        Assert.That(proof,Is.Not.Null);
+        Assert.That(proof!.Operation,Is.EqualTo(NativeExceptionOperation.ResumeUnwind));
+        Assert.That(proofs.Count,Is.EqualTo(13));
+        Assert.That(proofs[0x2000].EvidenceAddresses[0],Is.EqualTo(0x2000UL));
+        Assert.That(proofs[0x2000].EvidenceAddresses[^1],Is.EqualTo(end));
+        Assert.That(nativeChecks,Is.EqualTo(stripped?new[]{end}:Array.Empty<ulong>()));
+    }
+
+    [TestCase("__cxa_end_catch")] [TestCase("__cxa_rethrow")] [TestCase(null)]
+    public void CallWrapperRequiresResumeAndNeverPublishesFailedChains(string? symbol)
+    {
+        var published=0;
+        var proof=Arm64ExceptionRuntimeProof.Describe(0x1000,
+            at=>at==0x1000?Decode([0xf81f0ffe,0x940003ff]):[],
+            at=>at==0x2000?symbol:null,publish:_=>published++);
+        Assert.That(proof,Is.Null);Assert.That(published,Is.Zero);
+    }
+
+    [TestCase(0xb4000040U)] // conditional path: ordinary function, not an ABI wrapper
+    [TestCase(0xaa0103e0U)] // substitutes the exception argument
+    [TestCase(0xf9000001U)] // observable store through the exception argument
+    public void RejectsNontransparentWrappersEvenWithKnownResumeTarget(uint prefix)
+    {
+        Assert.That(Arm64ExceptionRuntimeProof.Describe(0x1000,
+            _=>Decode([prefix,0x140003ff]),at=>at==0x2000?"_Unwind_Resume":null),Is.Null);
+    }
+
+    [Test] public void CyclesAndExcessiveDepthFailWithoutPublishingPartialProofs()
+    {
+        var published=0;
+        Assert.That(Arm64ExceptionRuntimeProof.Describe(0x1000,
+            at=>Decode([0xf81f0ffe,0x97ffffff],at),_=>null,publish:_=>published++),Is.Null);
+        Assert.That(Arm64ExceptionRuntimeProof.Describe(0x1000,
+            at=>Decode([0x14000400],at),_=>null,publish:_=>published++),Is.Null);
+        Assert.That(published,Is.Zero);
+    }
+
     private static uint[] Body() => [0xf81f0ffe, 0x940003ff, 0x940007fe];
     private static List<Arm64Instruction> Decode(uint[] code, ulong at = 0x1000)
         => Disassembler.Disassemble(code.SelectMany(BitConverter.GetBytes).ToArray(), at, new(true, true, false)).ToList();

@@ -223,6 +223,10 @@ public class ISILControlFlowGraph
 
             if (block.Instructions.Count == 0)
             {
+                // Bypassing this block can merge distinct incoming paths or reorder
+                // predecessors. Keep it until phi lowering installs the edge copies.
+                if (block.Successors.Any(s => s.Instructions.Any(i => i.OpCode == OpCode.Phi)))
+                    continue;
                 // jumps into the removed block must be retargeted, which needs an unambiguous successor
                 if (block.Successors.Count != 1 && HasJumpOperandTo(block))
                     continue;
@@ -262,6 +266,24 @@ public class ISILControlFlowGraph
 
         foreach (var block in toRemove)
             Blocks.Remove(block);
+    }
+
+    /// <summary>Remove a CFG edge and its positionally associated SSA inputs together.
+    /// The caller remains responsible for rewriting its control-transfer instruction.</summary>
+    public bool RemoveEdge(Block from, Block to)
+    {
+        var successor = from.Successors.IndexOf(to);
+        var predecessor = to.Predecessors.IndexOf(from);
+        if (successor < 0 && predecessor < 0) return false;
+        if (successor < 0 || predecessor < 0)
+            throw new InvalidOperationException($"Cannot remove nonreciprocal edge {from.ID}->{to.ID}.");
+        var phis = to.Instructions.Where(i => i.OpCode == OpCode.Phi).ToArray();
+        if (phis.Any(p => p.Operands.Count != to.Predecessors.Count + 1))
+            throw new InvalidOperationException($"Cannot remove edge {from.ID}->{to.ID} with malformed phi inputs.");
+        foreach (var phi in phis) phi.RemoveOperandAt(predecessor + 1);
+        from.Successors.RemoveAt(successor);
+        to.Predecessors.RemoveAt(predecessor);
+        return true;
     }
 
     private bool HasJumpOperandTo(Block block) =>

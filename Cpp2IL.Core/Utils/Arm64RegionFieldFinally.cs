@@ -51,10 +51,9 @@ internal static class Arm64RegionFieldFinally
         foreach (var pair in generated)
         foreach (var instruction in pair.Value)
             if (!map.TryAdd(instruction, pair.Key)) return false;
-        var starts = generated.Where(p => Protected(p.Key.Address) && p.Value.Count != 0)
-            .Select(p => p.Value[0]).Where(indices.ContainsKey).OrderBy(i => indices[i]).ToArray();
-        if (starts.Length == 0) return false;
-        Trace($"try entry={indices[starts[0]]}: {starts[0]}, native 0x{map[starts[0]].Address:X}");
+        var start = CilRegionFinally.FindProtectedEntry(body,generated.Where(p=>Protected(p.Key.Address)).SelectMany(p=>p.Value));
+        if (start == null) return false;
+        Trace($"try entry={indices[start]}: {start}, native 0x{map.GetValueOrDefault(start)?.Address:X}");
         bool Coverage(IReadOnlyList<CilInstruction> region, IReadOnlyList<CilInstruction> reachable)
         {
             var members = new HashSet<CilInstruction>(region, ReferenceEqualityComparer.Instance);
@@ -76,7 +75,7 @@ internal static class Arm64RegionFieldFinally
                 { Trace($"unprotected throwing operation {i}, native 0x{source?.Address:X}"); return false; }
             return true;
         }
-        var applied = CilRegionFinally.TryApply(body, starts[0], cleanup[0], code[clean + 3],
+        var applied = CilRegionFinally.TryApply(body, start, cleanup[0], code[clean + 3],
             added => generated.Add(new Instruction(-1, OpCode.Nop) { Address = proof.LandingPads.Min() }, added.ToList()), Coverage, tracing ? Trace : null);
         Trace($"region CIL applied={applied}");
         if (applied) method.PutExtraData("NativeRegionFieldFinallyProof", proof);

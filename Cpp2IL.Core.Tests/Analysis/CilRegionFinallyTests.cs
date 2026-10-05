@@ -18,6 +18,49 @@ public class CilRegionFinallyTests
 {
     public sealed class CleanupState { public bool Active; }
 
+    [TestCase(false,false,false)] [TestCase(true,false,false)]
+    [TestCase(false,true,false)] [TestCase(true,true,false)]
+    [TestCase(false,false,true)] [TestCase(true,false,true)]
+    public void AutoEntryIncludesEarlyGuardAndColdThrowButExcludesPrefix(bool guard,bool workThrows,bool prefixThrows)
+    {
+        var module=new ModuleDefinition("auto-finally.dll",new AssemblyReference("mscorlib",new Version(4,0,0,0)));
+        var owner=new TypeDefinition("Generated","AutoFinally",AType.Public|AType.Abstract|AType.Sealed,module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(owner);var importer=module.DefaultImporter;
+        var action=importer.ImportTypeSignature(typeof(Action));
+        var method=new MethodDefinition("Run",AMethod.Public|AMethod.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void,[action,action,action,module.CorLibTypeFactory.Boolean]));
+        owner.Methods.Add(method);method.CilMethodBody=new CilMethodBody();var body=method.CilMethodBody;var code=body.Instructions;
+        var invoke=importer.ImportMethod(typeof(Action).GetMethod("Invoke")!);
+        code.Add(CilOpCodes.Ldarg_0);code.Add(CilOpCodes.Callvirt,invoke);
+        var start=new CilInstruction(CilOpCodes.Ldarg_3);var tail=new CilInstruction(CilOpCodes.Ldstr,"cold guard");
+        code.Add(start);code.Add(CilOpCodes.Brtrue_S,new CilInstructionLabel(tail));
+        var work=new CilInstruction(CilOpCodes.Ldarg_1);code.Add(work);code.Add(CilOpCodes.Callvirt,invoke);
+        var cleanup=new CilInstruction(CilOpCodes.Ldarg_2);code.Add(cleanup);code.Add(CilOpCodes.Callvirt,invoke);
+        var next=new CilInstruction(CilOpCodes.Ret);code.Add(next);
+        code.Add(tail);code.Add(CilOpCodes.Newobj,importer.ImportMethod(typeof(InvalidOperationException).GetConstructor([typeof(string)])!));code.Add(CilOpCodes.Throw);
+        var selected=CilRegionFinally.FindProtectedEntry(body,[work,tail]);Assert.That(selected,Is.SameAs(start));
+        Assert.That(CilRegionFinally.TryApply(body,selected!,cleanup,next),Is.True);
+        body.MaxStack=body.ComputeMaxStack();
+        var assembly=new AssemblyDefinition("AutoFinally"+Guid.NewGuid().ToString("N"),new Version(1,0,0,0));assembly.Modules.Add(module);
+        using var stream=new MemoryStream();module.Write(stream);
+        var run=Assembly.Load(stream.ToArray()).GetType("Generated.AutoFinally")!.GetMethod("Run")!;
+        var prefixes=0;var works=0;var cleanups=0;
+        var beforeError=new ArgumentException("prefix");var workError=new ArgumentException("work");
+        Action prefix=()=>{prefixes++;if(prefixThrows)throw beforeError;};
+        Action task=()=>{works++;if(workThrows)throw workError;};
+        Action finish=()=>cleanups++;
+        if(prefixThrows||guard||workThrows)
+        {
+            var error=Assert.Throws<TargetInvocationException>(()=>run.Invoke(null,[prefix,task,finish,guard]))!.InnerException;
+            if(prefixThrows)Assert.That(error,Is.SameAs(beforeError));
+            else if(guard)Assert.That(error,Is.TypeOf<InvalidOperationException>());
+            else Assert.That(error,Is.SameAs(workError));
+        }
+        else run.Invoke(null,[prefix,task,finish,guard]);
+        Assert.That(prefixes,Is.EqualTo(1));Assert.That(works,Is.EqualTo(prefixThrows||guard?0:1));
+        Assert.That(cleanups,Is.EqualTo(prefixThrows?0:1));
+    }
+
     [TestCase(false)] [TestCase(true)]
     public void FieldCleanupPreservesReturnValueAndOriginalException(bool throws)
     {

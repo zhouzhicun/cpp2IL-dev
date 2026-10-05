@@ -157,7 +157,7 @@ internal static class ArrayElementAddressRecovery
                 {
                     if (!ReferenceEquals(reader.Operands[i], local))
                     {
-                        if (MatchContext.ReadLocals(new Instruction(-1, OpCode.Return, reader.Operands[i])).Contains(local)) return false;
+                        if (OperandLocals.Read(reader.Operands[i]).Contains(local)) return false;
                         continue;
                     }
                     TypeAnalysisContext? referent = !callee.IsStatic && i == first

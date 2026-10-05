@@ -138,15 +138,8 @@ public static class IlGenerator
         // handler. A rejected candidate is projected back to its ordinary CFG.
         var managedCatch = Analysis.ManagedCatchRecovery.ForEmission(context);
 
-        // Change branch targets to instructions
-        foreach (var instruction in context.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions))
-        {
-            if (instruction.Operands.Count > 0 && instruction.Operands[0] is Block target)
-            {
-                if (target.Instructions.Count > 0)
-                    instruction.SetOperand(0, target.Instructions[0]);
-            }
-        }
+        // Branch binding belongs to this CIL projection. Keep the semantic graph's
+        // block targets intact for evidence queries, exception proofs and re-emission.
 
         var body = new CilMethodBody()
         {
@@ -305,9 +298,14 @@ public static class IlGenerator
 
                 if (instruction.Operands[0] is Block targetBlock)
                 {
-                    context.AddWarning($"Branch target block not in cfg: {instruction} ({targetBlock})");
-                    ilBranch.OpCode = CilOpCodes.Nop;
-                    ilBranch.Operand = null;
+                    if (context.ControlFlowGraph.Blocks.Contains(targetBlock))
+                        pendingBlockBranchFixups.Add((ilBranch, targetBlock));
+                    else
+                    {
+                        context.AddWarning($"Branch target block not in cfg: {instruction} ({targetBlock})");
+                        ilBranch.OpCode = CilOpCodes.Nop;
+                        ilBranch.Operand = null;
+                    }
                     continue;
                 }
 

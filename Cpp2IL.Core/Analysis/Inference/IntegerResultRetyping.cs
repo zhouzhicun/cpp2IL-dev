@@ -12,7 +12,7 @@ internal static class IntegerResultRetyping
     {
         var old = result.Type;
         result.Type = type;
-        if (old == null || old.FullName == type.FullName) return;
+        if (old == null || Utils.TypeIdentity.Same(old, type)) return;
         var visited = new HashSet<LocalVariable> { result };
         var queue = new Queue<LocalVariable>();
         queue.Enqueue(result);
